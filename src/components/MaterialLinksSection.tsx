@@ -23,6 +23,7 @@ import {
 import { SubjectBaseBadge } from './ui/SubjectBaseBadge';
 import { classifyModuleId } from '../utils/subjectClassification';
 import { getMacroParetoRank, sortMacrosByPareto } from '../utils/paretoOrdering';
+import { normalizeExternalUrlInput, sanitizeExternalUrl } from '../utils/urlSanitizer';
 
 export interface MaterialLinkItem {
   id: string;
@@ -144,6 +145,42 @@ function sanitizeAndDeduplicate(list: MaterialLinkItem[]): MaterialLinkItem[] {
   return result;
 }
 
+const OLD_DEPRECATED_DEFAULT_LINK_IDS = new Set([
+  'link-custom-5',
+  'link-custom-6',
+  'link-custom-7',
+  'link-init-1',
+  'link-init-2',
+  'link-init-3',
+  'link-init-4',
+  'link-init-5',
+  'link-init-6',
+]);
+
+/**
+ * Resolve os links iniciais respeitando integralmente listas já persistidas
+ * (inclusive arrays vazios `[]` ou remoção seletiva de links padrão),
+ * sem ressuscitar links padrão excluídos intencionalmente.
+ * Semeia INITIAL_DEFAULT_LINKS apenas quando ainda não há chave persistida (`rawSaved === null`).
+ */
+export function resolveInitialMaterialLinks(rawSaved: string | null): MaterialLinkItem[] {
+  if (rawSaved === null) {
+    return sanitizeAndDeduplicate(INITIAL_DEFAULT_LINKS);
+  }
+  try {
+    const parsed = JSON.parse(rawSaved);
+    if (Array.isArray(parsed)) {
+      const cleaned = parsed.filter(
+        (item: MaterialLinkItem) => item && !OLD_DEPRECATED_DEFAULT_LINK_IDS.has(item.id)
+      );
+      return sanitizeAndDeduplicate(cleaned);
+    }
+  } catch {
+    // fallback para padrão apenas em JSON inválido
+  }
+  return sanitizeAndDeduplicate(INITIAL_DEFAULT_LINKS);
+}
+
 interface MaterialLinksSectionProps {
   moduloId?: string;
   moduloTitulo?: string;
@@ -167,22 +204,9 @@ export const MaterialLinksSection: React.FC<MaterialLinksSectionProps> = ({
   secaoId,
   showAllModulesFilter = false
 }) => {
-  const [links, setLinks] = useState<MaterialLinkItem[]>(() => {
-    const saved = localStorage.getItem('transpetro_material_links_v1');
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          const oldDefaultIds = new Set(['link-custom-5', 'link-custom-6', 'link-custom-7', 'link-init-1', 'link-init-2', 'link-init-3', 'link-init-4', 'link-init-5', 'link-init-6']);
-          const userAddedOrKept = parsed.filter((item: MaterialLinkItem) => !oldDefaultIds.has(item.id));
-          return sanitizeAndDeduplicate([...userAddedOrKept, ...INITIAL_DEFAULT_LINKS]);
-        }
-      } catch (e) {
-        return sanitizeAndDeduplicate(INITIAL_DEFAULT_LINKS);
-      }
-    }
-    return sanitizeAndDeduplicate(INITIAL_DEFAULT_LINKS);
-  });
+  const [links, setLinks] = useState<MaterialLinkItem[]>(() =>
+    resolveInitialMaterialLinks(localStorage.getItem('transpetro_material_links_v1'))
+  );
 
   const [filterModulo, setFilterModulo] = useState<string>('todos');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -234,12 +258,7 @@ export const MaterialLinksSection: React.FC<MaterialLinksSectionProps> = ({
     const handleRestore = () => {
       try {
         const saved = localStorage.getItem('transpetro_material_links_v1');
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          setLinks(Array.isArray(parsed) ? sanitizeAndDeduplicate(parsed) : sanitizeAndDeduplicate(INITIAL_DEFAULT_LINKS));
-        } else {
-          setLinks(sanitizeAndDeduplicate(INITIAL_DEFAULT_LINKS));
-        }
+        setLinks(resolveInitialMaterialLinks(saved));
       } catch {
         // ignore
       }
@@ -322,9 +341,10 @@ export const MaterialLinksSection: React.FC<MaterialLinksSectionProps> = ({
       return;
     }
 
-    let validUrl = formUrl.trim();
-    if (!validUrl.startsWith('http://') && !validUrl.startsWith('https://')) {
-      validUrl = `https://${validUrl}`;
+    const validUrl = normalizeExternalUrlInput(formUrl);
+    if (!validUrl) {
+      setFormError('Informe uma URL válida iniciando com https:// ou http://.');
+      return;
     }
 
     if (editingItem) {
@@ -602,15 +622,24 @@ export const MaterialLinksSection: React.FC<MaterialLinksSectionProps> = ({
                   {item.url}
                 </div>
 
-                <a
-                  href={item.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="w-full py-2 px-3 rounded-lg bg-blue-50 hover:bg-blue-600 text-blue-700 hover:text-white font-bold text-xs flex items-center justify-center gap-1.5 border border-blue-200 hover:border-blue-600 transition shadow-2xs cursor-pointer"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  <span>Acessar Arquivo / Link</span>
-                </a>
+                {(() => {
+                  const safeHref = sanitizeExternalUrl(item.url);
+                  return safeHref ? (
+                    <a
+                      href={safeHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="w-full py-2 px-3 rounded-lg bg-blue-50 hover:bg-blue-600 text-blue-700 hover:text-white font-bold text-xs flex items-center justify-center gap-1.5 border border-blue-200 hover:border-blue-600 transition shadow-2xs cursor-pointer"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Acessar Arquivo / Link</span>
+                    </a>
+                  ) : (
+                    <span className="w-full py-2 px-3 rounded-lg bg-slate-100 text-slate-500 font-semibold text-xs flex items-center justify-center gap-1.5 border border-slate-200">
+                      Link inválido bloqueado por segurança
+                    </span>
+                  );
+                })()}
               </div>
             </div>
           );

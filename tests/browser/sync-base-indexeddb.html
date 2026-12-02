@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Etapa 05A.1 — Testes Reais IndexedDB | PETROBRAS — PARETO RECURSIVO</title>
+    <style>
+      :root {
+        --bg: #f8fafc;
+        --surface: #ffffff;
+        --surface-muted: #f1f5f9;
+        --border: #cbd5e1;
+        --text: #0f172a;
+        --text-muted: #475569;
+        --brand: #064e3b;
+        --brand-hover: #047857;
+        --pass-bg: #dcfce7;
+        --pass-fg: #166534;
+        --fail-bg: #fee2e2;
+        --fail-fg: #991b1b;
+        --pend-bg: #fef3c7;
+        --pend-fg: #92400e;
+        --info-bg: #e0f2fe;
+        --info-fg: #075985;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        padding: 24px;
+        background: var(--bg);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        line-height: 1.5;
+      }
+      .container {
+        max-width: 1080px;
+        margin: 0 auto;
+      }
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 20px 24px;
+        margin-bottom: 20px;
+        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+      }
+      .header-row {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: flex-start;
+        gap: 16px;
+      }
+      h1 {
+        margin: 0 0 6px 0;
+        font-size: 1.35rem;
+        color: var(--text);
+      }
+      .subtitle {
+        margin: 0;
+        color: var(--text-muted);
+        font-size: 0.92rem;
+      }
+      .env-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+        gap: 12px;
+        margin-top: 16px;
+        padding-top: 16px;
+        border-top: 1px solid var(--border);
+        font-size: 0.85rem;
+      }
+      .env-item strong {
+        display: block;
+        color: var(--text-muted);
+        font-weight: 600;
+        margin-bottom: 2px;
+      }
+      code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        background: var(--surface-muted);
+        padding: 2px 6px;
+        border-radius: 4px;
+        font-size: 0.84rem;
+      }
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 12px;
+        margin-top: 18px;
+      }
+      button {
+        border: 1px solid transparent;
+        border-radius: 8px;
+        padding: 10px 16px;
+        font-size: 0.9rem;
+        font-weight: 600;
+        cursor: pointer;
+        transition: background-color 0.15s ease, opacity 0.15s ease;
+      }
+      button:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+      .btn-primary {
+        background: var(--brand);
+        color: #ffffff;
+      }
+      .btn-primary:hover:not(:disabled) {
+        background: var(--brand-hover);
+      }
+      .btn-secondary {
+        background: var(--surface);
+        color: var(--text);
+        border-color: var(--border);
+      }
+      .btn-secondary:hover:not(:disabled) {
+        background: var(--surface-muted);
+      }
+      .status-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 6px 12px;
+        border-radius: 999px;
+        font-size: 0.84rem;
+        font-weight: 600;
+      }
+      .status-idle {
+        background: var(--surface-muted);
+        color: var(--text-muted);
+      }
+      .status-running {
+        background: var(--info-bg);
+        color: var(--info-fg);
+      }
+      .status-done {
+        background: var(--pass-bg);
+        color: var(--pass-fg);
+      }
+      .status-error {
+        background: var(--fail-bg);
+        color: var(--fail-fg);
+      }
+      .summary-grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(140px, 1fr));
+        gap: 12px;
+      }
+      .summary-box {
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 14px 16px;
+        background: var(--surface);
+      }
+      .summary-label {
+        font-size: 0.82rem;
+        color: var(--text-muted);
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.03em;
+      }
+      .summary-value {
+        font-size: 1.65rem;
+        font-weight: 700;
+        margin-top: 4px;
+      }
+      .val-pass { color: var(--pass-fg); }
+      .val-fail { color: var(--fail-fg); }
+      .val-pend { color: var(--pend-fg); }
+      .test-list {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .test-card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 16px 18px;
+      }
+      .test-head {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: center;
+        gap: 10px;
+        margin-bottom: 8px;
+      }
+      .test-title {
+        font-weight: 700;
+        font-size: 0.98rem;
+      }
+      .badge {
+        padding: 3px 10px;
+        border-radius: 6px;
+        font-size: 0.78rem;
+        font-weight: 700;
+        letter-spacing: 0.03em;
+      }
+      .badge-APROVADO { background: var(--pass-bg); color: var(--pass-fg); }
+      .badge-REPROVADO { background: var(--fail-bg); color: var(--fail-fg); }
+      .badge-PENDENTE { background: var(--pend-bg); color: var(--pend-fg); }
+      .test-observed {
+        margin: 0 0 10px 0;
+        font-size: 0.9rem;
+        color: var(--text);
+      }
+      .evidence-pre {
+        margin: 0;
+        padding: 10px 12px;
+        background: var(--surface-muted);
+        border: 1px solid #e2e8f0;
+        border-radius: 6px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 0.78rem;
+        color: #1e293b;
+        overflow-x: auto;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .safety-note {
+        margin-top: 12px;
+        font-size: 0.84rem;
+        color: var(--text-muted);
+      }
+    </style>
+  </head>
+  <body>
+    <main class="container">
+      <section class="card">
+        <div class="header-row">
+          <div>
+            <h1>Etapa 05A.1 — Validação Real em IndexedDB Nativo</h1>
+            <p class="subtitle">
+              Harness isolado para verificação em navegador real da implementação
+              <code>src/utils/syncBaseStorage.ts</code> com dados exclusivamente fictícios.
+            </p>
+          </div>
+          <div id="execution-indicator" class="status-pill status-idle" role="status" aria-live="polite">
+            Aguardando execução
+          </div>
+        </div>
+
+        <div class="env-grid">
+          <div class="env-item">
+            <strong>Banco Exclusivo de Teste</strong>
+            <code id="test-db-name">petro_pareto_sync_test_05a1</code>
+          </div>
+          <div class="env-item">
+            <strong>Banco de Produção (Protegido)</strong>
+            <code id="prod-db-name">petro_pareto_sync_v1</code>
+          </div>
+          <div class="env-item">
+            <strong>Isolamento de Storage</strong>
+            <span><code>localStorage</code> em sandbox em memória</span>
+          </div>
+          <div class="env-item">
+            <strong>Origem Atual</strong>
+            <code id="current-origin">-</code>
+          </div>
+        </div>
+
+        <div class="controls">
+          <button id="btn-run-all" class="btn-primary" type="button">
+            Executar todos os testes
+          </button>
+          <button id="btn-export-json" class="btn-secondary" type="button" disabled>
+            Exportar relatório JSON
+          </button>
+          <button id="btn-cleanup-test-db" class="btn-secondary" type="button" disabled>
+            Remover banco de teste
+          </button>
+        </div>
+        <p id="safety-feedback" class="safety-note">
+          O banco de produção não é acessado nem removido. A limpeza do banco de teste só é liberada após o término dos testes.
+        </p>
+      </section>
+
+      <section class="card" aria-label="Resumo da execução">
+        <div class="summary-grid">
+          <div class="summary-box">
+            <div class="summary-label">Total de Aprovados</div>
+            <div id="total-approved" class="summary-value val-pass">0</div>
+          </div>
+          <div class="summary-box">
+            <div class="summary-label">Total de Reprovados</div>
+            <div id="total-failed" class="summary-value val-fail">0</div>
+          </div>
+          <div class="summary-box">
+            <div class="summary-label">Total de Pendentes</div>
+            <div id="total-pending" class="summary-value val-pend">10</div>
+          </div>
+        </div>
+      </section>
+
+      <section aria-label="Resultados individuais dos testes">
+        <div id="test-results-container" class="test-list"></div>
+      </section>
+    </main>
+
+    <script type="module" src="/tests/browser/sync-base-indexeddb.ts"></script>
+  </body>
+</html>

@@ -95,8 +95,14 @@ import {
   inspectBackupFromJsonString,
   inspectBackupObject,
   restorePreRestoreRollbackSnapshot,
+  hasPreRestoreSafetySnapshot,
 } from '../src/utils/backupRestoreService';
 import { getBackupStats } from '../src/utils/backupStorage';
+import {
+  normalizeExternalUrlInput,
+  sanitizeExternalUrl,
+  sanitizeMindMapMediaUrl,
+} from '../src/utils/urlSanitizer';
 
 function resetAllTestState() {
   mockLocalStorage.failOnKey = null;
@@ -630,6 +636,40 @@ test('Teste 7 — Auditoria Integral (Espelhamento 1:1 dos 21 Módulos, Limpeza 
     );
   }
 });
+
+test('Teste 8 — Sanitização de URLs Importadas, Flag de Desfazer e Tamanho Exato do JSON', async () => {
+  resetAllTestState();
+  seedFullAppData();
+
+  assert.equal(hasPreRestoreSafetySnapshot(), false);
+
+  const bundle = await generateValidatedBackupAsync();
+  assert.equal(bundle.report.sizeBytes, new Blob([bundle.jsonString]).size);
+
+  const inspection = await inspectBackupFromJsonString(bundle.jsonString);
+  const res = await applyInspectedBackupRestore(inspection, {
+    preserveCurrentStateInStorage: true,
+  });
+  assert.equal(res.success, true);
+  assert.equal(hasPreRestoreSafetySnapshot(), true);
+
+  assert.equal(sanitizeExternalUrl('https://transpetro.com.br/dutos'), 'https://transpetro.com.br/dutos');
+  assert.equal(sanitizeExternalUrl('javascript:alert(1)'), null);
+  assert.equal(sanitizeExternalUrl('data:text/html,<script>alert(1)</script>'), null);
+  assert.equal(normalizeExternalUrlInput('drive.google.com/file/1'), 'https://drive.google.com/file/1');
+  assert.equal(normalizeExternalUrlInput('javascript:alert(1)'), null);
+  assert.equal(
+    sanitizeMindMapMediaUrl('data:image/png;base64,AAAA', 'image'),
+    'data:image/png;base64,AAAA'
+  );
+  assert.equal(sanitizeMindMapMediaUrl('data:image/svg+xml;base64,AAAA', 'image'), null);
+  assert.equal(
+    sanitizeMindMapMediaUrl('data:application/pdf;base64,JVBERi0=', 'pdf'),
+    'data:application/pdf;base64,JVBERi0='
+  );
+  assert.equal(sanitizeMindMapMediaUrl('javascript:alert(1)', 'pdf'), null);
+});
+
 
 
 

@@ -17,6 +17,11 @@ import {
   Upload,
   Eye
 } from 'lucide-react';
+import {
+  normalizeExternalUrlInput,
+  sanitizeExternalUrl,
+  sanitizeMindMapMediaUrl,
+} from '../utils/urlSanitizer';
 
 export interface MindMapItem {
   id: string;
@@ -227,7 +232,7 @@ export const MindMapSection: React.FC<MindMapSectionProps> = ({
   const handleProcessFile = async (file: File) => {
     setModalError(null);
     const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
-    const isImg = file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|svg)$/i.test(file.name);
+    const isImg = file.type.startsWith('image/') && file.type !== 'image/svg+xml' || /\.(png|jpe?g|webp|gif)$/i.test(file.name);
 
     if (!isPdf && !isImg) {
       setModalError('Por favor, selecione um arquivo de imagem (PNG, JPG, WebP) ou documento PDF.');
@@ -333,10 +338,12 @@ export const MindMapSection: React.FC<MindMapSectionProps> = ({
         setModalError('Por favor, insira o link ou URL do mapa mental.');
         return;
       }
-      finalUrl = mapUrl.trim();
-      if (!finalUrl.startsWith('http://') && !finalUrl.startsWith('https://')) {
-        finalUrl = `https://${finalUrl}`;
+      const normalizedUrl = normalizeExternalUrlInput(mapUrl);
+      if (!normalizedUrl) {
+        setModalError('Informe uma URL válida iniciando com https:// ou http://.');
+        return;
       }
+      finalUrl = normalizedUrl;
       finalType = finalUrl.toLowerCase().includes('.pdf') ? 'pdf' : mapType;
     }
 
@@ -440,14 +447,23 @@ export const MindMapSection: React.FC<MindMapSectionProps> = ({
                   onClick={() => setViewingMap(map)}
                   className="h-32 bg-slate-200/70 overflow-hidden relative cursor-pointer flex items-center justify-center group-hover:opacity-95"
                 >
-                  <img
-                    src={map.url}
-                    alt={map.titulo}
-                    className="w-full h-full object-cover"
-                    onError={(e) => {
-                      (e.target as HTMLElement).style.display = 'none';
-                    }}
-                  />
+                  {(() => {
+                    const safeThumbSrc = sanitizeMindMapMediaUrl(map.url, 'image');
+                    return safeThumbSrc ? (
+                      <img
+                        src={safeThumbSrc}
+                        alt={map.titulo}
+                        className="w-full h-full object-cover"
+                        onError={(e) => {
+                          (e.target as HTMLElement).style.display = 'none';
+                        }}
+                      />
+                    ) : (
+                      <span className="text-[11px] font-medium text-slate-500 px-3 text-center">
+                        Mídia bloqueada por segurança
+                      </span>
+                    );
+                  })()}
                   <div className="absolute inset-0 bg-slate-950/30 opacity-0 group-hover:opacity-100 transition-opacity duration-150 flex items-center justify-center text-white gap-1.5 font-semibold text-xs backdrop-blur-2xs">
                     <ZoomIn className="w-4 h-4" />
                     <span>Ampliar imagem</span>
@@ -784,18 +800,21 @@ export const MindMapSection: React.FC<MindMapSectionProps> = ({
                 </span>
               </div>
               <div className="flex items-center gap-2">
-                {viewingMap.url.startsWith('http') && (
-                  <a
-                    href={viewingMap.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
-                    title="Abrir link original em nova aba"
-                    aria-label="Abrir link original em nova aba"
-                  >
-                    <ExternalLink className="w-4 h-4" />
-                  </a>
-                )}
+                {(() => {
+                  const safeExternalHref = sanitizeExternalUrl(viewingMap.url);
+                  return safeExternalHref ? (
+                    <a
+                      href={safeExternalHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
+                      title="Abrir link original em nova aba"
+                      aria-label="Abrir link original em nova aba"
+                    >
+                      <ExternalLink className="w-4 h-4" />
+                    </a>
+                  ) : null;
+                })()}
                 <button 
                   type="button"
                   aria-label="Fechar visualização"
@@ -808,38 +827,52 @@ export const MindMapSection: React.FC<MindMapSectionProps> = ({
             </div>
 
             <div className="p-4 flex-1 overflow-auto bg-slate-950 flex items-center justify-center min-h-[300px]">
-              {viewingMap.tipo === 'image' ? (
-                <img
-                  src={viewingMap.url}
-                  alt={viewingMap.titulo}
-                  className="max-w-full max-h-[75vh] object-contain rounded-lg shadow-lg"
-                />
-              ) : (
-                <div className="w-full h-[70vh] flex flex-col items-center justify-center bg-slate-900 rounded-xl p-6 text-center text-white space-y-4">
-                  <FileText className="w-16 h-16 text-rose-500" aria-hidden="true" />
-                  <div>
-                    <h5 className="text-base font-bold">{viewingMap.titulo}</h5>
-                    <p className="text-xs text-slate-400 mt-1">Visualização do documento PDF</p>
+              {viewingMap.tipo === 'image' ? (() => {
+                const safeImgSrc = sanitizeMindMapMediaUrl(viewingMap.url, 'image');
+                return safeImgSrc ? (
+                  <img
+                    src={safeImgSrc}
+                    alt={viewingMap.titulo}
+                    className="max-w-full max-h-[75vh] object-contain rounded-lg shadow-lg"
+                  />
+                ) : (
+                  <p className="text-xs text-rose-300">Imagem bloqueada por protocolo inválido.</p>
+                );
+              })() : (() => {
+                const safePdfDataUrl = sanitizeMindMapMediaUrl(viewingMap.url, 'pdf');
+                const safePdfHref = sanitizeExternalUrl(viewingMap.url);
+                const isEmbeddedPdf = Boolean(
+                  safePdfDataUrl && safePdfDataUrl.startsWith('data:application/pdf')
+                );
+                return (
+                  <div className="w-full h-[70vh] flex flex-col items-center justify-center bg-slate-900 rounded-xl p-6 text-center text-white space-y-4">
+                    <FileText className="w-16 h-16 text-rose-500" aria-hidden="true" />
+                    <div>
+                      <h5 className="text-base font-bold">{viewingMap.titulo}</h5>
+                      <p className="text-xs text-slate-400 mt-1">Visualização do documento PDF</p>
+                    </div>
+                    {isEmbeddedPdf && safePdfDataUrl ? (
+                      <iframe
+                        src={safePdfDataUrl}
+                        title={viewingMap.titulo}
+                        className="w-full h-full rounded-lg border border-slate-700"
+                      />
+                    ) : safePdfHref ? (
+                      <a
+                        href={safePdfHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs flex items-center gap-2 transition"
+                      >
+                        <ExternalLink className="w-4 h-4" />
+                        <span>Abrir Documento PDF Completo</span>
+                      </a>
+                    ) : (
+                      <p className="text-xs text-rose-300">Documento bloqueado por protocolo inválido.</p>
+                    )}
                   </div>
-                  {viewingMap.url.startsWith('data:application/pdf') ? (
-                    <iframe
-                      src={viewingMap.url}
-                      title={viewingMap.titulo}
-                      className="w-full h-full rounded-lg border border-slate-700"
-                    />
-                  ) : (
-                    <a
-                      href={viewingMap.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="px-5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs flex items-center gap-2 transition"
-                    >
-                      <ExternalLink className="w-4 h-4" />
-                      <span>Abrir Documento PDF Completo</span>
-                    </a>
-                  )}
-                </div>
-              )}
+                );
+              })()}
             </div>
           </div>
         </div>

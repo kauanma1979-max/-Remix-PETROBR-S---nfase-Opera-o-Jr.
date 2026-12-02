@@ -317,11 +317,11 @@ export async function generateValidatedBackupAsync(
   // Revalidação final pós-serialização
   const reparsed = JSON.parse(jsonString) as CompleteBackupPayload;
   const postReport = validateBackupPayloadStructure(reparsed, sourceCounts, totalKeysFound);
-  postReport.sizeBytes = new Blob([jsonString]).size;
+  const initialSizeBytes = new Blob([jsonString]).size;
   postReport.sha256 = sha256;
 
   if (payload.integrity) {
-    payload.integrity.sizeBytes = postReport.sizeBytes;
+    payload.integrity.sizeBytes = initialSizeBytes;
   }
 
   if (!postReport.valid || !postReport.complete) {
@@ -331,9 +331,12 @@ export async function generateValidatedBackupAsync(
     );
   }
 
+  const finalJsonString = JSON.stringify(payload, null, 2);
+  postReport.sizeBytes = new Blob([finalJsonString]).size;
+
   return {
     payload,
-    jsonString: JSON.stringify(payload, null, 2),
+    jsonString: finalJsonString,
     report: postReport,
   };
 }
