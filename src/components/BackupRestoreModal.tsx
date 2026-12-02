@@ -35,6 +35,7 @@ import {
   type BackupIntegrityReport,
 } from '../utils/backupStorage';
 import { useAuth } from '../contexts/AuthContext';
+import { useSyncAutomation } from '../contexts/SyncAutomationContext';
 import { Modal } from './ui/Modal';
 import { Button } from './ui/Button';
 import { ConfirmDialog } from './ui/ConfirmDialog';
@@ -96,8 +97,8 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
     clearAuthError,
     signInWithGoogle,
     reconnectGoogleDrive,
-    signOut,
   } = useAuth();
+  const { openSafeSignOutDialog } = useSyncAutomation();
 
   const refreshLocalViews = () => {
     setStats(getBackupStats());
@@ -748,11 +749,11 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
                     size="sm"
                     isLoading={isAuthActionPending}
                     onClick={() => {
-                      void signOut();
+                      openSafeSignOutDialog();
                     }}
                     leftIcon={!isAuthActionPending ? <LogOut className="w-3.5 h-3.5" /> : undefined}
                   >
-                    Sair da conta Google
+                    ENCERRAR SESSÃO
                   </Button>
                 </div>
 

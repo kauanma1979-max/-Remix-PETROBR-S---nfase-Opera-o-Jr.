@@ -7,7 +7,10 @@ import {
   RotateCcw,
   Database,
   Flame,
+  LogOut,
 } from 'lucide-react';
+import { useAuth } from '../contexts/AuthContext';
+import { useSyncAutomation } from '../contexts/SyncAutomationContext';
 import { ProgressBar } from './ui/ProgressBar';
 import { PetrobrasLogo } from './PetrobrasLogo';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -57,6 +60,8 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenBackupModal,
 }) => {
   const headerRef = useRef<HTMLElement>(null);
+  const { isAuthenticated } = useAuth();
+  const { openSafeSignOutDialog } = useSyncAutomation();
   const [focusSnapshot, setFocusSnapshot] = useState<HeaderFocusSnapshot>(() =>
     readHeaderFocusSnapshot()
   );
@@ -261,6 +266,20 @@ export const Header: React.FC<HeaderProps> = ({
                 <Download className="w-3.5 h-3.5" aria-hidden="true" />
                 <span className="hidden sm:inline">Relatório</span>
               </button>
+
+              {isAuthenticated && (
+                <button
+                  id="btn-header-safe-signout"
+                  type="button"
+                  onClick={openSafeSignOutDialog}
+                  aria-label="Encerrar sessão com sincronização obrigatória prévia"
+                  title="Encerrar Sessão com Segurança"
+                  className="btn-tactile h-9 px-2.5 rounded-lg bg-[#05160E] hover:bg-[#113624] text-slate-200 hover:text-white border border-[#1F5A3D] transition-[color,background-color,border-color,transform] duration-150 ease-[var(--ease-out)] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5 text-[#FDB913]" aria-hidden="true" />
+                  <span className="hidden xl:inline">Encerrar sessão</span>
+                </button>
+              )}
 
               <button
                 id="btn-reset-progress"

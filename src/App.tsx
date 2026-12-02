@@ -11,6 +11,7 @@ import { DailySessionModal } from './components/DailySessionModal';
 import { TabMaterialEstudo } from './components/TabMaterialEstudo';
 import { FormulaCalculatorModal } from './components/FormulaCalculatorModal';
 import { BackupRestoreModal } from './components/BackupRestoreModal';
+import { SafeSignOutModal } from './components/SafeSignOutModal';
 import { NavigationTabs } from './components/NavigationTabs';
 import { ConfirmDialog } from './components/ui/ConfirmDialog';
 import { StudyResumePrompt } from './components/StudyResumePrompt';
@@ -299,6 +300,9 @@ Gerado em: ${new Date().toLocaleString('pt-BR')}
           onClose={() => setIsBackupModalOpen(false)}
           onDataRestored={handleDataRestored}
         />
+
+        {/* Safe Sign-Out Modal (4th Modality) */}
+        <SafeSignOutModal />
 
         {/* Formula Calculator Modal */}
         <FormulaCalculatorModal
