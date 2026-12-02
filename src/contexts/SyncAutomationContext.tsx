@@ -24,6 +24,7 @@ export interface SyncAutomationContextValue {
   confirmAndRunSafeSignOut: (confirmOpts?: {
     confirmFirstUpload?: boolean;
     confirmRecreateMissingRemote?: boolean;
+    confirmRenameLegacyRemote?: boolean;
   }) => Promise<'completed' | 'awaiting_conflicts' | 'awaiting_confirmation' | 'failed' | 'cancelled'>;
   resolveConflictsAndFinishSafeSignOut: (
     resolutions: Record<string, ConflictResolutionChoice>
@@ -190,6 +191,7 @@ export const SyncAutomationProvider: React.FC<{ children: React.ReactNode }> = (
     async (confirmOpts?: {
       confirmFirstUpload?: boolean;
       confirmRecreateMissingRemote?: boolean;
+      confirmRenameLegacyRemote?: boolean;
     }) => {
       return controllerRef.current!.confirmAndRunSafeSignOut(confirmOpts);
     },

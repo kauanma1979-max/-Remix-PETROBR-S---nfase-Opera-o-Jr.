@@ -198,10 +198,14 @@ interface MockDriveServerState {
   forceAuth401?: boolean;
   force403Reason?: string;
   forceUpload500?: boolean;
+  forceRenameFail500?: boolean;
   tamperRevisionBeforeUpdate?: boolean;
   tamperContentAfterUpload?: boolean;
+  tamperContentOnRename?: boolean;
   createCount: number;
   patchCount: number;
+  metadataPatchCount: number;
+  searchQueries: string[];
 }
 
 function extractMultipartJsonBody(rawBody: string): { metadata: any; jsonContent: string } {
@@ -232,10 +236,14 @@ function createMockDriveServer(initial?: Partial<MockDriveServerState>): {
     forceAuth401: initial?.forceAuth401,
     force403Reason: initial?.force403Reason,
     forceUpload500: initial?.forceUpload500,
+    forceRenameFail500: initial?.forceRenameFail500,
     tamperRevisionBeforeUpdate: initial?.tamperRevisionBeforeUpdate,
     tamperContentAfterUpload: initial?.tamperContentAfterUpload,
+    tamperContentOnRename: initial?.tamperContentOnRename,
     createCount: 0,
     patchCount: 0,
+    metadataPatchCount: 0,
+    searchQueries: [],
   };
 
   const jsonRes = (data: unknown, status = 200) =>
@@ -277,9 +285,46 @@ function createMockDriveServer(initial?: Partial<MockDriveServerState>): {
 
     // /drive/v3/files (list)
     if (url.pathname === '/drive/v3/files' && method === 'GET') {
-      return jsonRes({
-        files: state.files.filter((f) => !f.meta.trashed).map((f) => f.meta),
+      const q = url.searchParams.get('q') || '';
+      state.searchQueries.push(q);
+      const nameMatch = q.match(/name='([^']+)'/);
+      const filtered = state.files.filter((f) => {
+        if (f.meta.trashed) return false;
+        if (nameMatch && f.meta.name !== nameMatch[1]) return false;
+        return true;
       });
+      return jsonRes({
+        files: filtered.map((f) => f.meta),
+      });
+    }
+
+    // /drive/v3/files/:id (metadata-only PATCH rename)
+    if (url.pathname.startsWith('/drive/v3/files/') && method === 'PATCH') {
+      if (state.forceRenameFail500 || state.forceUpload500) {
+        return jsonRes({ error: { message: 'Rename Metadata Error' } }, 500);
+      }
+      const id = decodeURIComponent(url.pathname.slice('/drive/v3/files/'.length));
+      const found = state.files.find((f) => f.meta.id === id && !f.meta.trashed);
+      if (!found) {
+        return jsonRes({ error: { message: 'File not found' } }, 404);
+      }
+      const bodyJson = JSON.parse(String(init?.body || '{}')) as { name?: string };
+      if (typeof bodyJson.name !== 'string' || !bodyJson.name.trim()) {
+        return jsonRes({ error: { message: 'Invalid name' } }, 400);
+      }
+      const ver = state.nextVersion++;
+      found.meta = {
+        ...found.meta,
+        name: bodyJson.name,
+        modifiedTime: new Date(1796212800000 + ver * 1000).toISOString(),
+        version: String(ver),
+        headRevisionId: `rev-${ver}`,
+      };
+      if (state.tamperContentOnRename) {
+        found.content = `${found.content}\n`;
+      }
+      state.metadataPatchCount += 1;
+      return jsonRes(found.meta);
     }
 
     // /drive/v3/files/:id (content or metadata)

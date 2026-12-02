@@ -6,6 +6,7 @@ import {
   BACKUP_FILE_NAME,
   BACKUP_MODULES_REGISTRY,
   BACKUP_SCHEMA_VERSION,
+  LEGACY_DRIVE_BACKUP_FILE_NAME,
   STORAGE_KEYS,
 } from '../src/utils/backupRegistry';
 import type { CompleteBackupPayload } from '../src/utils/backupMigration';
@@ -219,11 +220,14 @@ interface MockDriveState {
   nextVersion: number;
   forceAuth401?: boolean;
   forceUpload500?: boolean;
+  forceRename500?: boolean;
   tamperPostWrite?: boolean;
   uploadDelayMs?: number;
   patchCount: number;
+  metadataPatchCount: number;
   createCount: number;
   listCount: number;
+  searchQueries: string[];
 }
 
 function createMockFetch(state: MockDriveState, driveEmail = 'aluno@petro.test'): typeof fetch {
@@ -249,7 +253,35 @@ function createMockFetch(state: MockDriveState, driveEmail = 'aluno@petro.test')
 
     if (url.pathname === '/drive/v3/files' && method === 'GET') {
       state.listCount += 1;
-      return jsonRes({ files: state.files.map((f) => f.meta) });
+      const q = url.searchParams.get('q') || '';
+      state.searchQueries.push(q);
+      const nameMatch = q.match(/name='([^']+)'/);
+      const filtered = state.files.filter((f) => {
+        if (f.meta.trashed) return false;
+        if (nameMatch && f.meta.name !== nameMatch[1]) return false;
+        return true;
+      });
+      return jsonRes({ files: filtered.map((f) => f.meta) });
+    }
+
+    if (url.pathname.startsWith('/drive/v3/files/') && method === 'PATCH') {
+      if (state.forceRename500 || state.forceUpload500) {
+        return jsonRes({ error: { message: 'Rename Error' } }, 500);
+      }
+      const id = decodeURIComponent(url.pathname.slice('/drive/v3/files/'.length));
+      const found = state.files.find((f) => f.meta.id === id && !f.meta.trashed);
+      if (!found) return jsonRes({ error: { message: 'Not found' } }, 404);
+      const body = JSON.parse(String(init?.body || '{}')) as { name?: string };
+      const ver = state.nextVersion++;
+      found.meta = {
+        ...found.meta,
+        name: body.name || found.meta.name,
+        modifiedTime: new Date(1796212800000 + ver * 1000).toISOString(),
+        version: String(ver),
+        headRevisionId: `rev-${ver}`,
+      };
+      state.metadataPatchCount += 1;
+      return jsonRes(found.meta);
     }
 
     if (url.pathname.startsWith('/drive/v3/files/') && method === 'GET') {
@@ -365,8 +397,10 @@ async function createAutomationTestHarness(opts?: {
     nextVersion: 2,
     uploadDelayMs: opts?.uploadDelayMs,
     patchCount: 0,
+    metadataPatchCount: 0,
     createCount: 0,
     listCount: 0,
+    searchQueries: [],
   };
 
   let baseRecord: SyncBaseSnapshotRecord | null = opts?.initialBasePayload
@@ -1201,3 +1235,135 @@ test('32. Dados locais e BASE IndexedDB permanecem preservados após logout conc
     ['day-1', 'day-keep']
   );
 });
+
+// ============================================================================
+// PARTE C — TESTES DO NOVO NOME OFICIAL & MIGRAÇÃO NA AUTOMAÇÃO (33 a 36)
+// ============================================================================
+
+test('33. Sincronização manual, autosave 20min e ao-fechar operam com o novo nome Petrobras_Enfase_Operacao_Jr.json', async () => {
+  const base = await createV23Payload({ completedDays: ['day-1'] });
+  const local = await createV23Payload({ completedDays: ['day-1', 'day-manual'] });
+  const h = await createAutomationTestHarness({
+    initialLocal: local,
+    initialBasePayload: base,
+    initialRemotePayload: base,
+  });
+
+  // 1) Manual
+  const r1 = await h.controller.triggerManualSync();
+  assert.equal(r1?.status, 'completed');
+  if (r1?.status === 'completed') {
+    assert.equal(r1.remoteFile.name, 'Petrobras_Enfase_Operacao_Jr.json');
+  }
+  assert.ok(h.driveState.searchQueries.some((q) => q.includes("name='Petrobras_Enfase_Operacao_Jr.json'")));
+
+  // 2) Autosave (20 min)
+  h.controller.setModalityPreference('autosaveEnabled', true);
+  await h.setLocal(await createV23Payload({ completedDays: ['day-1', 'day-manual', 'day-auto'] }));
+  await h.clock.advanceBy(20 * 60 * 1000);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(h.driveState.patchCount, 2);
+  assert.equal(h.controller.getSnapshot().remoteStatus.file?.name, 'Petrobras_Enfase_Operacao_Jr.json');
+
+  // 3) Ao fechar
+  h.controller.setModalityPreference('syncOnCloseEnabled', true);
+  await h.setLocal(await createV23Payload({ completedDays: ['day-1', 'day-manual', 'day-auto', 'day-close'] }));
+  const r3 = await h.controller.handleAppClosingSignal('pagehide');
+  assert.equal(r3?.status, 'completed');
+  assert.equal(h.driveState.patchCount, 3);
+  assert.equal(h.driveState.files[0].meta.name, BACKUP_FILE_NAME);
+});
+
+test('34. Autosave com apenas arquivo legado PLATAFORMA TRANSPETRO.json pausa sem renomear automaticamente e aceita confirmação manual', async () => {
+  const base = await createV23Payload({ completedDays: ['day-1'] });
+  const local = await createV23Payload({ completedDays: ['day-1', 'day-new'] });
+  const h = await createAutomationTestHarness({
+    initialLocal: local,
+    initialBasePayload: base,
+    initialRemotePayload: base,
+  });
+  h.driveState.files[0].meta.name = LEGACY_DRIVE_BACKUP_FILE_NAME;
+  h.driveState.files[0].meta.id = 'legacy-auto-id-99';
+
+  h.controller.setModalityPreference('autosaveEnabled', true);
+  const autoRes = await h.controller.handleAutosaveTick();
+  assert.equal(autoRes?.status, 'confirmation_required');
+  assert.equal(h.driveState.metadataPatchCount, 0);
+  assert.equal(h.driveState.files[0].meta.name, LEGACY_DRIVE_BACKUP_FILE_NAME);
+  assert.equal(h.controller.getSnapshot().pendingConfirmation?.kind, 'rename_legacy_remote');
+
+  // Confirmação explícita do usuário
+  const confirmed = await h.controller.triggerManualSync({ confirmRenameLegacyRemote: true });
+  assert.equal(confirmed?.status, 'completed');
+  assert.equal(h.driveState.metadataPatchCount, 1);
+  assert.equal(h.driveState.createCount, 0);
+  assert.equal(h.driveState.files[0].meta.id, 'legacy-auto-id-99');
+  assert.equal(h.driveState.files[0].meta.name, 'Petrobras_Enfase_Operacao_Jr.json');
+  if (confirmed?.status === 'completed') {
+    assert.equal(confirmed.migrationReport?.migrated, true);
+    assert.equal(confirmed.migrationReport?.preservedFileId, 'legacy-auto-id-99');
+  }
+});
+
+test('35. ENCERRAR SESSÃO com arquivo legado exige confirmação explícita antes de renomear e concluir logout', async () => {
+  const base = await createV23Payload({ completedDays: ['day-1'] });
+  const local = await createV23Payload({ completedDays: ['day-1', 'day-exit'] });
+  const h = await createAutomationTestHarness({
+    initialLocal: local,
+    initialBasePayload: base,
+    initialRemotePayload: base,
+  });
+  h.driveState.files[0].meta.name = LEGACY_DRIVE_BACKUP_FILE_NAME;
+  h.driveState.files[0].meta.id = 'legacy-exit-id-77';
+
+  const firstExit = await h.controller.confirmAndRunSafeSignOut();
+  assert.equal(firstExit, 'awaiting_confirmation');
+  assert.equal(h.getSignOutCalls(), 0);
+  assert.equal(h.driveState.metadataPatchCount, 0);
+
+  const confirmedExit = await h.controller.confirmAndRunSafeSignOut({ confirmRenameLegacyRemote: true });
+  assert.equal(confirmedExit, 'completed');
+  assert.equal(h.driveState.metadataPatchCount, 1);
+  assert.equal(h.driveState.createCount, 0);
+  assert.equal(h.driveState.files[0].meta.id, 'legacy-exit-id-77');
+  assert.equal(h.driveState.files[0].meta.name, 'Petrobras_Enfase_Operacao_Jr.json');
+  assert.equal(h.getSignOutCalls(), 1);
+});
+
+test('36. Existência simultânea de arquivo novo e legado bloqueia automação e ENCERRAR SESSÃO sem excluir nenhum arquivo', async () => {
+  const synced = await createV23Payload({ completedDays: ['day-1'] });
+  const local = await createV23Payload({ completedDays: ['day-1', 'day-local'] });
+  const h = await createAutomationTestHarness({
+    initialLocal: local,
+    initialBasePayload: synced,
+    initialRemotePayload: synced,
+  });
+
+  // Adiciona também o arquivo legado simultaneamente
+  const legacyJson = JSON.stringify(synced);
+  h.driveState.files.push({
+    meta: {
+      id: 'legacy-coexist-2',
+      name: LEGACY_DRIVE_BACKUP_FILE_NAME,
+      mimeType: 'application/json',
+      modifiedTime: '2026-12-01T10:00:00.000Z',
+      version: '1',
+      headRevisionId: 'rev-legacy',
+      size: legacyJson.length,
+      md5Checksum: 'm-leg',
+      trashed: false,
+    },
+    content: legacyJson,
+  });
+
+  const exitRes = await h.controller.confirmAndRunSafeSignOut();
+  assert.equal(exitRes, 'failed');
+  assert.equal(h.getSignOutCalls(), 0);
+  assert.equal(h.driveState.files.length, 2);
+  assert.equal(h.driveState.patchCount, 0);
+  assert.equal(h.driveState.metadataPatchCount, 0);
+  assert.equal(h.controller.getSnapshot().pausedReason, 'both_files_exist');
+  assert.ok(h.controller.getSnapshot().bothFilesConflict?.officialFile.id === 'drive-file-1');
+  assert.ok(h.controller.getSnapshot().bothFilesConflict?.legacyFile.id === 'legacy-coexist-2');
+});
+

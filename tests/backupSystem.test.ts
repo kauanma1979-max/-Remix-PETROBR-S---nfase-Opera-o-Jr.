@@ -83,9 +83,12 @@ import {
   BACKUP_FILE_NAME,
   BACKUP_MODULES_REGISTRY,
   EXCLUDED_STORAGE_KEYS,
+  LEGACY_BACKUP_FILE_NAME,
+  LEGACY_DRIVE_BACKUP_FILE_NAME,
   STORAGE_KEYS,
 } from '../src/utils/backupRegistry';
 import {
+  downloadValidatedBackupFile,
   generateValidatedBackupAsync,
   generateCompleteBackupSync,
 } from '../src/utils/backupSerializer';
@@ -97,7 +100,7 @@ import {
   restorePreRestoreRollbackSnapshot,
   hasPreRestoreSafetySnapshot,
 } from '../src/utils/backupRestoreService';
-import { getBackupStats } from '../src/utils/backupStorage';
+import { exportFullBackup, getBackupStats } from '../src/utils/backupStorage';
 import {
   normalizeExternalUrlInput,
   sanitizeExternalUrl,
@@ -543,7 +546,9 @@ test('Teste 6 — Regressão Geral (Nome do Arquivo, Estatísticas e Rollback Pr
   resetAllTestState();
   seedFullAppData();
 
-  assert.equal(BACKUP_FILE_NAME, 'PLATAFORMA TRANSPETRO.json');
+  assert.equal(BACKUP_FILE_NAME, 'Petrobras_Enfase_Operacao_Jr.json');
+  assert.equal(LEGACY_DRIVE_BACKUP_FILE_NAME, 'PLATAFORMA TRANSPETRO.json');
+  assert.equal(LEGACY_BACKUP_FILE_NAME, 'PLATAFORMA TRANSPETRO.json');
   const stats = getBackupStats();
   assert.equal(stats.errorNotebookCount, 2);
   assert.equal(stats.verticalTopicsCount, 2);
@@ -670,6 +675,54 @@ test('Teste 8 — Sanitização de URLs Importadas, Flag de Desfazer e Tamanho E
   assert.equal(sanitizeMindMapMediaUrl('javascript:alert(1)', 'pdf'), null);
 });
 
+test('Teste 9 — Exportação manual (.JSON) gera download com nome oficial Petrobras_Enfase_Operacao_Jr.json e schema v2.3', async () => {
+  resetAllTestState();
+  seedFullAppData();
 
+  const capturedLinks: Array<{ attrs: Record<string, string>; clicked: boolean }> = [];
+  const prevDocument = (globalThis as any).document;
+  const prevCreateObjectURL = URL.createObjectURL;
+  const prevRevokeObjectURL = URL.revokeObjectURL;
 
+  try {
+    (globalThis as any).document = {
+      createElement(tag: string) {
+        assert.equal(tag, 'a');
+        const link = {
+          href: '',
+          attrs: {} as Record<string, string>,
+          clicked: false,
+          setAttribute(k: string, v: string) {
+            this.attrs[k] = v;
+          },
+          click() {
+            this.clicked = true;
+          },
+        };
+        capturedLinks.push(link);
+        return link;
+      },
+      body: {
+        appendChild() {},
+        removeChild() {},
+      },
+    };
+    URL.createObjectURL = () => 'blob:mock-petrobras-backup';
+    URL.revokeObjectURL = () => {};
 
+    const bundle = await downloadValidatedBackupFile();
+    assert.equal(bundle.payload.version, '2.3');
+    assert.equal(capturedLinks.length, 1);
+    assert.equal(capturedLinks[0].attrs.download, 'Petrobras_Enfase_Operacao_Jr.json');
+    assert.equal(capturedLinks[0].clicked, true);
+
+    await exportFullBackup();
+    assert.equal(capturedLinks.length, 2);
+    assert.equal(capturedLinks[1].attrs.download, 'Petrobras_Enfase_Operacao_Jr.json');
+    assert.equal(capturedLinks[1].clicked, true);
+  } finally {
+    (globalThis as any).document = prevDocument;
+    URL.createObjectURL = prevCreateObjectURL;
+    URL.revokeObjectURL = prevRevokeObjectURL;
+  }
+});

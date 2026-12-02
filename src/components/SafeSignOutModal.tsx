@@ -155,13 +155,17 @@ export const SafeSignOutModal: React.FC = () => {
                   size="sm"
                   onClick={() =>
                     void confirmAndRunSafeSignOut(
-                      pendingConfirmation.kind === 'create_first_remote'
+                      pendingConfirmation.kind === 'rename_legacy_remote'
+                        ? { confirmRenameLegacyRemote: true }
+                        : pendingConfirmation.kind === 'create_first_remote'
                         ? { confirmFirstUpload: true }
                         : { confirmRecreateMissingRemote: true }
                     )
                   }
                 >
-                  Confirmar Envio e Encerrar Sessão
+                  {pendingConfirmation.kind === 'rename_legacy_remote'
+                    ? 'Confirmar Renomeação e Encerrar Sessão'
+                    : 'Confirmar Envio e Encerrar Sessão'}
                 </Button>
               </>
             )}
@@ -301,12 +305,27 @@ export const SafeSignOutModal: React.FC = () => {
             <div className="bg-amber-50 border border-amber-300 rounded-xl p-3.5 space-y-2 text-amber-950">
               <div className="font-bold flex items-center gap-2">
                 <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0" aria-hidden="true" />
-                <span>Confirmação necessária antes de gravar no Google Drive</span>
+                <span>
+                  {pendingConfirmation.kind === 'rename_legacy_remote'
+                    ? `Confirmar renomeação segura para ${BACKUP_FILE_NAME}`
+                    : 'Confirmação necessária antes de gravar no Google Drive'}
+                </span>
               </div>
               <p className="text-[11px] leading-relaxed">{pendingConfirmation.message}</p>
-              <div className="text-[11px] font-mono tabular-nums bg-white rounded-md p-2 border border-amber-200">
-                {BACKUP_FILE_NAME} · {pendingConfirmation.localTotalRecords} registros · SHA-256:{' '}
-                {pendingConfirmation.localSha256 ? `${pendingConfirmation.localSha256.slice(0, 16)}...` : '—'}
+              <div className="text-[11px] font-mono tabular-nums bg-white rounded-md p-2 border border-amber-200 space-y-0.5">
+                <div>
+                  {pendingConfirmation.targetFileName || BACKUP_FILE_NAME} ·{' '}
+                  {pendingConfirmation.localTotalRecords} registros · SHA-256:{' '}
+                  {pendingConfirmation.localSha256
+                    ? `${pendingConfirmation.localSha256.slice(0, 16)}...`
+                    : '—'}
+                </div>
+                {pendingConfirmation.legacyFile && (
+                  <div>
+                    Origem: {pendingConfirmation.legacyFile.name} · File ID:{' '}
+                    {pendingConfirmation.legacyFile.id}
+                  </div>
+                )}
               </div>
             </div>
           )}

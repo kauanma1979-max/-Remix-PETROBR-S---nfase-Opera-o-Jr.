@@ -88,6 +88,7 @@ export type SyncPausedReason =
   | 'confirmation_required'
   | 'uid_isolation'
   | 'duplicate_files'
+  | 'both_files_exist'
   | null;
 
 export interface SyncAutomationPreferences {
@@ -143,12 +144,19 @@ export interface SyncAutomationSnapshot {
   lastError: { step: SyncStepId; code: string; message: string } | null;
   pendingConflictSession: PendingSyncConflictSession | null;
   pendingConfirmation: {
-    kind: 'create_first_remote' | 'recreate_missing_remote';
+    kind: 'create_first_remote' | 'recreate_missing_remote' | 'rename_legacy_remote';
     message: string;
     localTotalRecords: number;
     localSha256: string;
+    legacyFile?: DriveFileMetadata;
+    targetFileName?: string;
   } | null;
   duplicateFiles: DriveFileMetadata[];
+  bothFilesConflict: {
+    officialFile: DriveFileMetadata;
+    legacyFile: DriveFileMetadata;
+    message: string;
+  } | null;
   uidIsolationEval: WorkspaceEvaluationResult | null;
   baseStatus: {
     status: 'loading' | 'absent' | 'present' | 'corrupted';
@@ -156,7 +164,7 @@ export interface SyncAutomationSnapshot {
     message?: string;
   };
   remoteStatus: {
-    status: 'unchecked' | 'missing' | 'found' | 'duplicates';
+    status: 'unchecked' | 'missing' | 'found' | 'duplicates' | 'both_exist' | 'legacy_only';
     file: DriveFileMetadata | null;
     duplicates: DriveFileMetadata[];
   };
@@ -404,6 +412,7 @@ export function createSyncAutomationController(deps: SyncAutomationControllerDep
   let pendingConflictSession: PendingSyncConflictSession | null = null;
   let pendingConfirmation: SyncAutomationSnapshot['pendingConfirmation'] = null;
   let duplicateFiles: DriveFileMetadata[] = [];
+  let bothFilesConflict: SyncAutomationSnapshot['bothFilesConflict'] = null;
   let uidIsolationEval: WorkspaceEvaluationResult | null = null;
   let safeSignOut: SafeSignOutState = createInitialSafeSignOutState();
 
@@ -448,6 +457,7 @@ export function createSyncAutomationController(deps: SyncAutomationControllerDep
       pendingConflictSession,
       pendingConfirmation: pendingConfirmation ? { ...pendingConfirmation } : null,
       duplicateFiles: [...duplicateFiles],
+      bothFilesConflict: bothFilesConflict ? { ...bothFilesConflict } : null,
       uidIsolationEval,
       baseStatus: { ...baseStatus },
       remoteStatus: { ...remoteStatus },
@@ -511,7 +521,13 @@ export function createSyncAutomationController(deps: SyncAutomationControllerDep
     if (isShuttingDown || isSyncing) return false;
     if (pendingConflictSession || pendingConfirmation) return false;
     if (pausedReason === 'auth_expired' || pausedReason === 'conflicts') return false;
-    if (pausedReason === 'uid_isolation' || pausedReason === 'duplicate_files') return false;
+    if (
+      pausedReason === 'uid_isolation' ||
+      pausedReason === 'duplicate_files' ||
+      pausedReason === 'both_files_exist'
+    ) {
+      return false;
+    }
     return true;
   }
 
@@ -612,6 +628,7 @@ export function createSyncAutomationController(deps: SyncAutomationControllerDep
       pendingConflictSession = null;
       pendingConfirmation = null;
       duplicateFiles = [];
+      bothFilesConflict = null;
       lastSyncAt = outcome.syncedAt;
       remoteStatus = {
         status: 'found',
@@ -628,6 +645,7 @@ export function createSyncAutomationController(deps: SyncAutomationControllerDep
 
     if (outcome.status === 'conflicts_pending') {
       pendingConflictSession = outcome.session;
+      bothFilesConflict = null;
       remoteStatus = {
         status: 'found',
         file: outcome.session.remoteFileMeta,
@@ -640,12 +658,18 @@ export function createSyncAutomationController(deps: SyncAutomationControllerDep
     }
 
     if (outcome.status === 'confirmation_required') {
-      remoteStatus = { status: 'missing', file: null, duplicates: [] };
+      bothFilesConflict = null;
+      remoteStatus =
+        outcome.confirmationKind === 'rename_legacy_remote' && outcome.legacyFile
+          ? { status: 'legacy_only', file: outcome.legacyFile, duplicates: [] }
+          : { status: 'missing', file: null, duplicates: [] };
       pendingConfirmation = {
         kind: outcome.confirmationKind,
         message: outcome.message,
         localTotalRecords: outcome.localTotalRecords,
         localSha256: outcome.localSha256,
+        ...(outcome.legacyFile ? { legacyFile: outcome.legacyFile } : {}),
+        ...(outcome.targetFileName ? { targetFileName: outcome.targetFileName } : {}),
       };
       pausedReason = 'confirmation_required';
       lastError = null;
@@ -653,6 +677,7 @@ export function createSyncAutomationController(deps: SyncAutomationControllerDep
     }
 
     if (outcome.status === 'blocked_duplicate_files') {
+      bothFilesConflict = null;
       duplicateFiles = [...outcome.duplicates];
       remoteStatus = {
         status: 'duplicates',
@@ -663,6 +688,27 @@ export function createSyncAutomationController(deps: SyncAutomationControllerDep
       lastError = {
         step: 'locating_remote',
         code: 'duplicate_files',
+        message: outcome.message,
+      };
+      return;
+    }
+
+    if (outcome.status === 'blocked_both_files_exist') {
+      duplicateFiles = [];
+      bothFilesConflict = {
+        officialFile: outcome.officialFile,
+        legacyFile: outcome.legacyFile,
+        message: outcome.message,
+      };
+      remoteStatus = {
+        status: 'both_exist',
+        file: outcome.officialFile,
+        duplicates: [outcome.officialFile, outcome.legacyFile],
+      };
+      pausedReason = 'both_files_exist';
+      lastError = {
+        step: 'locating_remote',
+        code: 'both_files_exist',
         message: outcome.message,
       };
       return;
@@ -742,6 +788,7 @@ export function createSyncAutomationController(deps: SyncAutomationControllerDep
           {
             confirmFirstUpload: options?.confirmFirstUpload,
             confirmRecreateMissingRemote: options?.confirmRecreateMissingRemote,
+            confirmRenameLegacyRemote: options?.confirmRenameLegacyRemote,
             onProgress: (step, label) => {
               if (epochAtStart !== sessionEpoch) return;
               syncProgress = { step, label };
@@ -979,6 +1026,7 @@ export function createSyncAutomationController(deps: SyncAutomationControllerDep
       pendingConflictSession = null;
       pendingConfirmation = null;
       duplicateFiles = [];
+      bothFilesConflict = null;
       remoteStatus = { status: 'unchecked', file: null, duplicates: [] };
       safeSignOut = preservedSignOut;
       confirmedSyncedSeq = localMutationSeq;
@@ -1132,6 +1180,7 @@ export function createSyncAutomationController(deps: SyncAutomationControllerDep
   async function confirmAndRunSafeSignOut(confirmOpts?: {
     confirmFirstUpload?: boolean;
     confirmRecreateMissingRemote?: boolean;
+    confirmRenameLegacyRemote?: boolean;
   }): Promise<'completed' | 'awaiting_conflicts' | 'awaiting_confirmation' | 'failed' | 'cancelled'> {
     if (!authState.isAuthenticated || !authState.firebaseUid) {
       return 'cancelled';
@@ -1245,11 +1294,13 @@ export function createSyncAutomationController(deps: SyncAutomationControllerDep
       const outcome = await executeSingleFlightSync('safe_signout', {
         confirmFirstUpload: confirmOpts?.confirmFirstUpload,
         confirmRecreateMissingRemote: confirmOpts?.confirmRecreateMissingRemote,
+        confirmRenameLegacyRemote: confirmOpts?.confirmRenameLegacyRemote,
         onProgress: (step) => {
           if (signOutCancelled || epochAtStart !== sessionEpoch) return;
           if (
             step === 'validating_merged' ||
             step === 'verifying_remote_write' ||
+            step === 'verifying_remote_rename' ||
             step === 'updating_base'
           ) {
             safeSignOut = { ...safeSignOut, step: 'verifying_integrity' };

@@ -2,13 +2,14 @@
  * Cliente Google Drive API v3 — PETROBRAS PARETO RECURSIVO
  * - Opera exclusivamente com o escopo mínimo `https://www.googleapis.com/auth/drive.file`
  * - Nunca persiste tokens OAuth (recebe Bearer token em memória por chamada)
- * - Utiliza um único arquivo visível no Drive do usuário (`PLATAFORMA TRANSPETRO.json`)
+ * - Utiliza um único arquivo visível no Drive do usuário (`Petrobras_Enfase_Operacao_Jr.json`)
  * - Não utiliza `appDataFolder` e não cria arquivos auxiliares/tombstones
+ * - Suporta migração segura de nome por atualização exclusiva de metadados (preservando File ID e conteúdo)
  * - Implementa detecção de duplicatas e verificação de revisão pré/pós-gravação
  *   (Google Drive API v3 não garante atomicidade condicional absoluta via If-Match/ETag)
  */
 
-import { BACKUP_FILE_NAME } from '../utils/backupRegistry';
+import { BACKUP_FILE_NAME, LEGACY_DRIVE_BACKUP_FILE_NAME } from '../utils/backupRegistry';
 
 export const DRIVE_API_BASE_URL = 'https://www.googleapis.com/drive/v3';
 export const DRIVE_UPLOAD_BASE_URL = 'https://www.googleapis.com/upload/drive/v3';
@@ -42,6 +43,21 @@ export interface DriveFileRevisionSnapshot {
 export interface DriveLocateResult {
   status: 'missing' | 'found' | 'duplicates';
   file: DriveFileMetadata | null;
+  duplicates: DriveFileMetadata[];
+}
+
+export type DriveMigrationLocateSituation =
+  | 'only_official'
+  | 'only_legacy'
+  | 'neither'
+  | 'both_exist'
+  | 'duplicates_official'
+  | 'duplicates_legacy';
+
+export interface DriveMigrationLocateResult {
+  situation: DriveMigrationLocateSituation;
+  officialFile: DriveFileMetadata | null;
+  legacyFile: DriveFileMetadata | null;
   duplicates: DriveFileMetadata[];
 }
 
@@ -666,13 +682,181 @@ export function createGoogleDriveClient(clientOptions?: GoogleDriveClientOptions
     return normalizeDriveMetadata(await res.json());
   }
 
+  /**
+   * Busca primeiro o arquivo oficial (`BACKUP_FILE_NAME`) e, exclusivamente para
+   * detecção de migração e compatibilidade, verifica se existe arquivo com o nome antigo.
+   */
+  async function locateBackupAndLegacyFiles(
+    accessToken: string
+  ): Promise<DriveMigrationLocateResult> {
+    const officialRes = await locateBackupFile(accessToken, BACKUP_FILE_NAME);
+    if (officialRes.status === 'duplicates') {
+      return {
+        situation: 'duplicates_official',
+        officialFile: null,
+        legacyFile: null,
+        duplicates: officialRes.duplicates,
+      };
+    }
+
+    const legacyRes = await locateBackupFile(accessToken, LEGACY_DRIVE_BACKUP_FILE_NAME);
+    if (legacyRes.status === 'duplicates') {
+      return {
+        situation: 'duplicates_legacy',
+        officialFile: null,
+        legacyFile: null,
+        duplicates: legacyRes.duplicates,
+      };
+    }
+
+    if (officialRes.status === 'found' && legacyRes.status === 'found') {
+      return {
+        situation: 'both_exist',
+        officialFile: officialRes.file,
+        legacyFile: legacyRes.file,
+        duplicates: [],
+      };
+    }
+
+    if (officialRes.status === 'missing' && legacyRes.status === 'found') {
+      return {
+        situation: 'only_legacy',
+        officialFile: null,
+        legacyFile: legacyRes.file,
+        duplicates: [],
+      };
+    }
+
+    if (officialRes.status === 'found') {
+      return {
+        situation: 'only_official',
+        officialFile: officialRes.file,
+        legacyFile: null,
+        duplicates: [],
+      };
+    }
+
+    return {
+      situation: 'neither',
+      officialFile: null,
+      legacyFile: null,
+      duplicates: [],
+    };
+  }
+
+  /**
+   * Atualiza EXCLUSIVAMENTE os metadados (campo `name`) na Google Drive API v3,
+   * sem reenviar ou alterar o conteúdo do arquivo e preservando o mesmo File ID.
+   */
+  async function renameBackupFileMetadata(
+    accessToken: string,
+    params: {
+      fileId: string;
+      newName?: string;
+      expectedRevision?: DriveFileRevisionSnapshot;
+    }
+  ): Promise<DriveFileMetadata> {
+    const token = assertToken(accessToken);
+    const trimmedId = typeof params.fileId === 'string' ? params.fileId.trim() : '';
+    if (!trimmedId) {
+      throw new DriveServiceError(
+        'invalid_argument',
+        'ID do arquivo remoto ausente para renomeação de metadados.'
+      );
+    }
+
+    const targetName = (params.newName || BACKUP_FILE_NAME).trim();
+    if (!targetName) {
+      throw new DriveServiceError(
+        'invalid_argument',
+        'Novo nome de arquivo inválido para renomeação.'
+      );
+    }
+
+    // 1. Verificar revisão atual antes de alterar metadados
+    const currentMeta = await getFileMetadata(token, trimmedId);
+    if (
+      params.expectedRevision &&
+      hasRevisionDiverged(params.expectedRevision, currentMeta)
+    ) {
+      throw new DriveServiceError(
+        'concurrent_modification',
+        'O arquivo no Google Drive foi modificado externamente antes da renomeação. Nenhum arquivo foi alterado ou criado; tente novamente.',
+        {
+          recoverable: true,
+          details: {
+            expected: params.expectedRevision,
+            current: extractRevisionSnapshot(currentMeta),
+          },
+        }
+      );
+    }
+
+    // 2. Garantir que não exista outro arquivo com o nome de destino
+    const collisionCheck = await locateBackupFile(token, targetName);
+    if (collisionCheck.status === 'duplicates') {
+      throw new DriveServiceError(
+        'duplicate_files',
+        `Existem ${collisionCheck.duplicates.length} arquivos "${targetName}" no Google Drive. A renomeação foi interrompida para evitar colisão.`,
+        { recoverable: true, details: collisionCheck.duplicates }
+      );
+    }
+    if (collisionCheck.status === 'found' && collisionCheck.file && collisionCheck.file.id !== trimmedId) {
+      throw new DriveServiceError(
+        'duplicate_files',
+        `Já existe outro arquivo "${targetName}" (ID: ${collisionCheck.file.id}) no Google Drive. Nenhum arquivo foi sobrescrito ou excluído.`,
+        { recoverable: true, details: collisionCheck.file }
+      );
+    }
+
+    // 3. PATCH somente metadados (/drive/v3/files/{fileId}, sem /upload)
+    const fields = 'id,name,mimeType,modifiedTime,version,headRevisionId,size,md5Checksum,trashed';
+    const url = `${DRIVE_API_BASE_URL}/files/${encodeURIComponent(
+      trimmedId
+    )}?fields=${encodeURIComponent(fields)}`;
+
+    const res = await performDriveFetch(
+      fetchImpl,
+      url,
+      {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json; charset=UTF-8',
+        },
+        body: JSON.stringify({
+          name: targetName,
+        }),
+      },
+      { onAuthExpired }
+    );
+
+    const renamedMeta = normalizeDriveMetadata(await res.json());
+    if (renamedMeta.id !== trimmedId) {
+      throw new DriveServiceError(
+        'invalid_response',
+        `Divergência inesperada de File ID após renomeação (esperado ${trimmedId}, retornado ${renamedMeta.id}).`
+      );
+    }
+    if (renamedMeta.name !== targetName) {
+      throw new DriveServiceError(
+        'invalid_response',
+        `O nome retornado pelo Google Drive após renomeação ("${renamedMeta.name}") difere do nome oficial esperado ("${targetName}").`
+      );
+    }
+
+    return renamedMeta;
+  }
+
   return {
     verifyGoogleAccountIdentity,
     locateBackupFile,
+    locateBackupAndLegacyFiles,
     getFileMetadata,
     downloadBackupFileContent,
     createBackupFile,
     updateBackupFile,
+    renameBackupFileMetadata,
   };
 }
 

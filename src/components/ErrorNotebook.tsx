@@ -1363,7 +1363,7 @@ export const ErrorNotebook: React.FC = () => {
                     e.stopPropagation();
                     handleAddError(e, true);
                   }}
-                  title="Salva o registro e baixa o arquivo completo Petrobras_Enfase_Operacao_Jr.json"
+                  title={`Salva o registro e baixa o arquivo completo ${BACKUP_FILE_NAME}`}
                 >
                   Salvar e Baixar Backup
                 </Button>
@@ -1538,7 +1538,7 @@ export const ErrorNotebook: React.FC = () => {
                       e.stopPropagation();
                       handleSaveEdit(e, true);
                     }}
-                    title="Salva as alterações e baixa o arquivo completo Petrobras_Enfase_Operacao_Jr.json"
+                    title={`Salva as alterações e baixa o arquivo completo ${BACKUP_FILE_NAME}`}
                   >
                     Salvar e Baixar Backup
                   </Button>

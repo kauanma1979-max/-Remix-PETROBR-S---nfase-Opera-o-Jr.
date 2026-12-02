@@ -31,8 +31,9 @@ export interface BackupModuleDefinition {
   isRawString?: boolean;
 }
 
-export const BACKUP_FILE_NAME = 'PLATAFORMA TRANSPETRO.json';
-export const LEGACY_BACKUP_FILE_NAME = 'Petrobras_Enfase_Operacao_Jr.json';
+export const BACKUP_FILE_NAME = 'Petrobras_Enfase_Operacao_Jr.json';
+export const LEGACY_DRIVE_BACKUP_FILE_NAME = 'PLATAFORMA TRANSPETRO.json';
+export const LEGACY_BACKUP_FILE_NAME = LEGACY_DRIVE_BACKUP_FILE_NAME;
 export const BACKUP_SCHEMA_VERSION = '2.3';
 export const BACKUP_APP_NAME = 'PETROBRAS - PARETO RECURSIVO';
 export const UNKNOWN_FIELDS_STORAGE_KEY = 'transpetro_backup_unknown_fields_v1';

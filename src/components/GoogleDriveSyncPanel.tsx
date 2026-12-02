@@ -17,13 +17,17 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
-import { BACKUP_FILE_NAME } from '../utils/backupRegistry';
+import { BACKUP_FILE_NAME, LEGACY_DRIVE_BACKUP_FILE_NAME } from '../utils/backupRegistry';
 import {
   createUidWorkspaceManager,
   type UidSyncStatusMeta,
 } from '../utils/uidWorkspaceService';
 import type { ConflictResolutionChoice } from '../utils/syncConflictResolution';
 import type { SyncChangeState } from '../services/syncAutomationService';
+import {
+  migrateLegacyDriveBackupFile,
+  type LegacyMigrationOutcome,
+} from '../services/googleDriveSyncOrchestrator';
 import { useAuth } from '../contexts/AuthContext';
 import { useSyncAutomation } from '../contexts/SyncAutomationContext';
 import { Button } from './ui/Button';
@@ -33,6 +37,8 @@ interface GoogleDriveSyncPanelProps {
   isModalOpen: boolean;
   onDataChanged?: () => void;
 }
+
+const EXPECTED_LEGACY_DRIVE_FILE_ID = '1RscIaWoLAbjBWpoJsEicMpzKWv5iiXKA';
 
 function formatPtBrDate(iso: string | null | undefined): string {
   if (!iso) return '—';
@@ -161,6 +167,11 @@ export const GoogleDriveSyncPanel: React.FC<GoogleDriveSyncPanelProps> = ({
   const [isDiagnosticsOpen, setIsDiagnosticsOpen] = useState<boolean>(false);
   const [isSwitchingWorkspace, setIsSwitchingWorkspace] = useState<boolean>(false);
   const [workspaceFeedback, setWorkspaceFeedback] = useState<string | null>(null);
+  const [isMigratingMetadataOnly, setIsMigratingMetadataOnly] = useState<boolean>(false);
+  const [isRenameConfirmOpen, setIsRenameConfirmOpen] = useState<boolean>(false);
+  const [metadataMigrationStep, setMetadataMigrationStep] = useState<string | null>(null);
+  const [metadataMigrationOutcome, setMetadataMigrationOutcome] =
+    useState<LegacyMigrationOutcome | null>(null);
 
   const refreshLocalMeta = useCallback(async () => {
     if (authUser?.uid) {
@@ -173,6 +184,9 @@ export const GoogleDriveSyncPanel: React.FC<GoogleDriveSyncPanelProps> = ({
 
   useEffect(() => {
     setWorkspaceFeedback(null);
+    setMetadataMigrationOutcome(null);
+    setMetadataMigrationStep(null);
+    setIsRenameConfirmOpen(false);
     setIsConflictModalOpen(false);
     if (authUser?.uid) {
       setUidSyncStatus(workspaceManager.getUidSyncStatus(authUser.uid));
@@ -190,6 +204,7 @@ export const GoogleDriveSyncPanel: React.FC<GoogleDriveSyncPanelProps> = ({
   const handleTriggerSync = async (confirmOptions?: {
     confirmFirstUpload?: boolean;
     confirmRecreateMissingRemote?: boolean;
+    confirmRenameLegacyRemote?: boolean;
   }) => {
     setWorkspaceFeedback(null);
     const outcome = await triggerManualSync(confirmOptions);
@@ -210,6 +225,31 @@ export const GoogleDriveSyncPanel: React.FC<GoogleDriveSyncPanelProps> = ({
     }
 
     await refreshLocalMeta();
+  };
+
+  const handleMetadataOnlyRename = async (expectedFileId = EXPECTED_LEGACY_DRIVE_FILE_ID) => {
+    if (isMigratingMetadataOnly || isSyncing) return;
+    setIsMigratingMetadataOnly(true);
+    setMetadataMigrationOutcome(null);
+    setMetadataMigrationStep('Iniciando validação prévia do arquivo legado no Google Drive...');
+
+    try {
+      const result = await migrateLegacyDriveBackupFile({
+        confirmRename: true,
+        expectedFileId,
+        onProgress: (_step, label) => {
+          setMetadataMigrationStep(label);
+        },
+      });
+      setMetadataMigrationOutcome(result);
+      if (result.status === 'migrated' || result.status === 'already_migrated') {
+        dismissConfirmationPrompt();
+      }
+      await refreshLocalMeta();
+    } finally {
+      setIsMigratingMetadataOnly(false);
+      setMetadataMigrationStep(null);
+    }
   };
 
   const handleConfirmConflicts = async (resolutions: Record<string, ConflictResolutionChoice>) => {
@@ -282,6 +322,7 @@ export const GoogleDriveSyncPanel: React.FC<GoogleDriveSyncPanelProps> = ({
     pendingConfirmation,
     pendingConflictSession,
     duplicateFiles,
+    bothFilesConflict,
     preferences,
     hasPendingChanges,
     changeState,
@@ -314,6 +355,12 @@ export const GoogleDriveSyncPanel: React.FC<GoogleDriveSyncPanelProps> = ({
         return remoteStatus.file
           ? `${remoteStatus.file.name} · Atualizado ${formatPtBrDate(remoteStatus.file.modifiedTime)}`
           : BACKUP_FILE_NAME;
+      case 'legacy_only':
+        return remoteStatus.file
+          ? `${remoteStatus.file.name} (aguardando renomeação para ${BACKUP_FILE_NAME})`
+          : `Arquivo anterior aguardando renomeação para ${BACKUP_FILE_NAME}`;
+      case 'both_exist':
+        return `2 arquivos no Drive (${BACKUP_FILE_NAME} e nome antigo)`;
       case 'missing':
         return `${BACKUP_FILE_NAME} não encontrado no Drive`;
       case 'duplicates':
@@ -517,10 +564,10 @@ export const GoogleDriveSyncPanel: React.FC<GoogleDriveSyncPanelProps> = ({
         </div>
 
         {/* Progresso em execução */}
-        {syncProgress && (
+        {(syncProgress || metadataMigrationStep) && (
           <div className="bg-[#E6F4EC]/70 border border-[#008542]/30 rounded-lg p-3 flex items-center gap-2.5 text-xs text-[#071F14] font-medium">
             <Loader2 className="w-4 h-4 animate-spin text-[#008542] shrink-0" aria-hidden="true" />
-            <span>{syncProgress.label}</span>
+            <span>{metadataMigrationStep || syncProgress?.label}</span>
           </div>
         )}
 
@@ -598,55 +645,234 @@ export const GoogleDriveSyncPanel: React.FC<GoogleDriveSyncPanelProps> = ({
           </div>
         )}
 
-        {/* Confirmação explícita 5A (primeiro arquivo) ou 5D (remoto desapareceu) */}
+        {/* Confirmação explícita 5A (primeiro arquivo), 5D (remoto desapareceu) ou Migração de Nome */}
         {pendingConfirmation && (
           <div
             role="region"
-            aria-label="Confirmação necessária para gravar no Google Drive"
+            aria-label="Confirmação necessária para operar no Google Drive"
             className="bg-amber-50 border border-amber-300 rounded-lg p-3.5 space-y-2.5 text-xs text-amber-950"
           >
             <div className="font-bold flex items-center gap-2">
               <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0" aria-hidden="true" />
               <span>
-                {pendingConfirmation.kind === 'create_first_remote'
-                  ? 'Confirmar criação do primeiro arquivo no Google Drive'
-                  : 'Arquivo remoto ausente: confirmar reenvio para o Google Drive'}
+                {pendingConfirmation.kind === 'rename_legacy_remote'
+                  ? `Confirmar renomeação segura para ${BACKUP_FILE_NAME}`
+                  : pendingConfirmation.kind === 'create_first_remote'
+                  ? `Confirmar criação do primeiro arquivo (${BACKUP_FILE_NAME})`
+                  : `Arquivo remoto ausente: confirmar reenvio de ${BACKUP_FILE_NAME}`}
               </span>
             </div>
             <p className="text-[11px] leading-relaxed text-amber-900">
               {pendingConfirmation.message}
             </p>
-            <div className="text-[11px] font-mono tabular-nums text-slate-700 bg-white rounded-md p-2 border border-amber-200">
-              Arquivo: {BACKUP_FILE_NAME} · Registros locais: {pendingConfirmation.localTotalRecords} · SHA-256:{' '}
-              {pendingConfirmation.localSha256
-                ? pendingConfirmation.localSha256.slice(0, 16) + '...'
-                : '—'}
+            <div className="text-[11px] font-mono tabular-nums text-slate-700 bg-white rounded-md p-2 border border-amber-200 space-y-0.5">
+              <div>
+                Arquivo oficial: {pendingConfirmation.targetFileName || BACKUP_FILE_NAME} · Registros:{' '}
+                {pendingConfirmation.localTotalRecords} · SHA-256:{' '}
+                {pendingConfirmation.localSha256
+                  ? pendingConfirmation.localSha256.slice(0, 16) + '...'
+                  : '—'}
+              </div>
+              {pendingConfirmation.legacyFile && (
+                <div>
+                  Arquivo anterior: {pendingConfirmation.legacyFile.name} · File ID preservado:{' '}
+                  {pendingConfirmation.legacyFile.id}
+                </div>
+              )}
             </div>
             <div className="flex flex-wrap items-center justify-end gap-2">
               <Button
                 variant="outline"
                 size="sm"
-                disabled={isSyncing}
+                disabled={isSyncing || isMigratingMetadataOnly}
                 onClick={dismissConfirmationPrompt}
               >
                 Cancelar
               </Button>
+              {pendingConfirmation.kind === 'rename_legacy_remote' && (
+                <Button
+                  id="btn-confirm-drive-metadata-only-rename"
+                  variant="secondary"
+                  size="sm"
+                  isLoading={isMigratingMetadataOnly}
+                  disabled={isSyncing}
+                  onClick={() =>
+                    void handleMetadataOnlyRename(pendingConfirmation.legacyFile?.id)
+                  }
+                >
+                  Somente Renomear Metadados (Preserva BASE)
+                </Button>
+              )}
               <Button
                 id="btn-confirm-drive-initial-upload"
                 variant="primary"
                 size="sm"
                 isLoading={isSyncing}
+                disabled={isMigratingMetadataOnly}
                 onClick={() =>
                   void handleTriggerSync(
-                    pendingConfirmation.kind === 'create_first_remote'
+                    pendingConfirmation.kind === 'rename_legacy_remote'
+                      ? { confirmRenameLegacyRemote: true }
+                      : pendingConfirmation.kind === 'create_first_remote'
                       ? { confirmFirstUpload: true }
                       : { confirmRecreateMissingRemote: true }
                   )
                 }
               >
-                Confirmar e Enviar ao Google Drive
+                {pendingConfirmation.kind === 'rename_legacy_remote'
+                  ? 'Renomear e Sincronizar Agora'
+                  : 'Confirmar e Enviar ao Google Drive'}
               </Button>
             </div>
+          </div>
+        )}
+
+        {/* Migração direta de nome no Google Drive (sempre visível quando autenticado e autorizado) */}
+        {isAuthenticated && hasDriveAuthorization && (
+          <div
+            role="region"
+            aria-label="Renomeação do backup no Google Drive"
+            className="bg-white border border-slate-200 rounded-lg p-3.5 space-y-3"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1 min-w-0">
+                <div className="text-xs font-bold text-slate-900">
+                  Migração oficial do arquivo no Google Drive
+                </div>
+                <p className="text-[11px] text-slate-600 leading-relaxed">
+                  Renomeia o arquivo de backup existente para o novo nome oficial, preservando o conteúdo e o identificador original.
+                </p>
+                <div className="text-[11px] font-mono text-slate-600 flex flex-wrap gap-x-3 gap-y-0.5">
+                  <span>Atual: {LEGACY_DRIVE_BACKUP_FILE_NAME}</span>
+                  <span>Novo: {BACKUP_FILE_NAME}</span>
+                  <span>File ID esperado: {EXPECTED_LEGACY_DRIVE_FILE_ID}</span>
+                </div>
+              </div>
+
+              <Button
+                id="btn-rename-backup-google-drive"
+                variant="secondary"
+                size="sm"
+                isLoading={isMigratingMetadataOnly}
+                disabled={isSyncing || isMigratingMetadataOnly || !isOnline}
+                onClick={() => {
+                  setMetadataMigrationOutcome(null);
+                  setIsRenameConfirmOpen(true);
+                }}
+                className="shrink-0"
+              >
+                RENOMEAR BACKUP NO GOOGLE DRIVE
+              </Button>
+            </div>
+
+            {isRenameConfirmOpen && (
+              <div
+                role="alertdialog"
+                aria-label="Confirmar renomeação do arquivo de backup no Google Drive"
+                className="bg-amber-50 border border-amber-300 rounded-lg p-3 space-y-2.5 text-xs text-amber-950"
+              >
+                <p className="leading-relaxed font-medium">
+                  Você está prestes a renomear o arquivo {LEGACY_DRIVE_BACKUP_FILE_NAME} para {BACKUP_FILE_NAME}. O conteúdo e o ID original serão preservados. Nenhum novo arquivo será criado. Deseja continuar?
+                </p>
+                <div className="bg-white border border-amber-200 rounded-md p-2 text-[11px] font-mono space-y-0.5 text-slate-800">
+                  <div>Nome atual: {LEGACY_DRIVE_BACKUP_FILE_NAME}</div>
+                  <div>Novo nome: {BACKUP_FILE_NAME}</div>
+                  <div>File ID esperado: {EXPECTED_LEGACY_DRIVE_FILE_ID}</div>
+                </div>
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <Button
+                    id="btn-cancel-rename-backup-drive"
+                    variant="outline"
+                    size="sm"
+                    disabled={isMigratingMetadataOnly}
+                    onClick={() => setIsRenameConfirmOpen(false)}
+                  >
+                    Cancelar
+                  </Button>
+                  <Button
+                    id="btn-confirm-rename-backup-drive"
+                    variant="primary"
+                    size="sm"
+                    isLoading={isMigratingMetadataOnly}
+                    onClick={() => {
+                      setIsRenameConfirmOpen(false);
+                      void handleMetadataOnlyRename(EXPECTED_LEGACY_DRIVE_FILE_ID);
+                    }}
+                  >
+                    Confirmar e Renomear
+                  </Button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Relatório da migração isolada de metadados (sem upload / sem alterar BASE) */}
+        {metadataMigrationOutcome && (
+          <div
+            role="region"
+            aria-label="Relatório de migração de metadados no Google Drive"
+            className={`rounded-lg p-3.5 border text-xs space-y-1.5 ${
+              metadataMigrationOutcome.status === 'migrated' ||
+              metadataMigrationOutcome.status === 'already_migrated'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                : 'bg-rose-50 border-rose-300 text-rose-950'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2 font-bold">
+              <span>
+                {metadataMigrationOutcome.status === 'migrated'
+                  ? 'RENOMEAÇÃO CONCLUÍDA'
+                  : metadataMigrationOutcome.status === 'already_migrated'
+                  ? `Arquivo oficial já ativo: ${BACKUP_FILE_NAME}`
+                  : `Falha ou bloqueio na renomeação (${metadataMigrationOutcome.status})`}
+              </span>
+              <button
+                type="button"
+                onClick={() => setMetadataMigrationOutcome(null)}
+                aria-label="Fechar relatório de migração"
+                className="p-0.5 opacity-70 hover:opacity-100 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </div>
+            {metadataMigrationOutcome.status === 'migrated' ? (
+              <div className="font-mono text-[11px] space-y-1">
+                <div>Nome anterior: {metadataMigrationOutcome.migrationReport.previousFileName}</div>
+                <div>Nome novo: {metadataMigrationOutcome.migrationReport.newFileName}</div>
+                <div>
+                  File ID preservado: {metadataMigrationOutcome.migrationReport.preservedFileId} (
+                  {metadataMigrationOutcome.migrationReport.idPreserved ? 'idêntico' : 'divergente'})
+                </div>
+                <div className="break-all">
+                  SHA-256 anterior: {metadataMigrationOutcome.migrationReport.preRenameSha256}
+                </div>
+                <div className="break-all">
+                  SHA-256 posterior: {metadataMigrationOutcome.migrationReport.postRenameSha256}
+                </div>
+                <div className="font-sans text-emerald-900 pt-0.5 font-medium">
+                  Resultado da validação:{' '}
+                  {metadataMigrationOutcome.migrationReport.nameConfirmed &&
+                  metadataMigrationOutcome.migrationReport.idPreserved &&
+                  metadataMigrationOutcome.migrationReport.integrityConfirmed
+                    ? 'Aprovada — nome oficial confirmado no Drive, File ID idêntico, conteúdo integral e schema v2.3 válidos, SHA-256 idêntico. Nenhum arquivo criado, nenhum upload realizado, nenhuma exclusão e BASE IndexedDB preservada.'
+                    : 'Divergência detectada na validação pós-renomeação.'}
+                </div>
+              </div>
+            ) : (
+              <div className="text-[11px] leading-relaxed space-y-1">
+                <div>
+                  {'message' in metadataMigrationOutcome
+                    ? metadataMigrationOutcome.message
+                    : 'Operação finalizada.'}
+                </div>
+                {metadataMigrationOutcome.status !== 'already_migrated' && (
+                  <div className="font-medium">
+                    Nenhum novo arquivo foi criado e nenhum conteúdo existente foi alterado ou excluído.
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -676,6 +902,40 @@ export const GoogleDriveSyncPanel: React.FC<GoogleDriveSyncPanelProps> = ({
           </div>
         )}
 
+        {/* Caso D — Arquivo antigo e arquivo novo encontrados simultaneamente */}
+        {bothFilesConflict && (
+          <div
+            role="region"
+            aria-label="Diagnóstico de dois arquivos de backup no Google Drive"
+            className="bg-rose-50 border border-rose-300 rounded-lg p-3.5 space-y-2 text-xs text-rose-950"
+          >
+            <div className="font-bold flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" aria-hidden="true" />
+              <span>Dois arquivos de backup encontrados no Google Drive — sincronização pausada</span>
+            </div>
+            <p className="text-[11px] leading-relaxed text-rose-900">
+              {bothFilesConflict.message}
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] font-mono">
+              <div className="bg-white border border-rose-200 rounded-md p-2 space-y-0.5">
+                <div className="font-bold text-slate-900">Arquivo Oficial</div>
+                <div className="truncate">Nome: {bothFilesConflict.officialFile.name}</div>
+                <div className="truncate">ID: {bothFilesConflict.officialFile.id}</div>
+                <div>Modificado: {formatPtBrDate(bothFilesConflict.officialFile.modifiedTime)}</div>
+              </div>
+              <div className="bg-white border border-rose-200 rounded-md p-2 space-y-0.5">
+                <div className="font-bold text-slate-900">Arquivo Anterior (Legado)</div>
+                <div className="truncate">Nome: {bothFilesConflict.legacyFile.name}</div>
+                <div className="truncate">ID: {bothFilesConflict.legacyFile.id}</div>
+                <div>Modificado: {formatPtBrDate(bothFilesConflict.legacyFile.modifiedTime)}</div>
+              </div>
+            </div>
+            <p className="text-[11px] text-rose-800">
+              Nenhum arquivo foi escolhido, sobrescrito ou excluído. Remova ou mova a cópia excedente no Google Drive e clique em &ldquo;Sincronizar agora&rdquo;.
+            </p>
+          </div>
+        )}
+
         {/* Duplicatas no Drive */}
         {remoteStatus.status === 'duplicates' && (
           <div className="bg-rose-50 border border-rose-200 rounded-lg p-3 space-y-1.5 text-xs text-rose-900">
@@ -685,7 +945,7 @@ export const GoogleDriveSyncPanel: React.FC<GoogleDriveSyncPanelProps> = ({
             <ul className="list-disc pl-4 text-[11px] font-mono space-y-0.5">
               {duplicateFiles.map((f) => (
                 <li key={f.id}>
-                  ID: {f.id} · Modificado: {formatPtBrDate(f.modifiedTime)}
+                  {f.name} · ID: {f.id} · Modificado: {formatPtBrDate(f.modifiedTime)}
                 </li>
               ))}
             </ul>
@@ -822,6 +1082,11 @@ export const GoogleDriveSyncPanel: React.FC<GoogleDriveSyncPanelProps> = ({
               <span>Diagnóstico da Sincronização e Isolamento</span>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 font-mono">
+              <div className="truncate">Nome oficial: {BACKUP_FILE_NAME}</div>
+              <div className="truncate">
+                Arquivo atual no Drive:{' '}
+                {remoteStatus.file?.name || uidSyncStatus?.lastDriveFileName || BACKUP_FILE_NAME}
+              </div>
               <div className="truncate">Firebase UID: {authUser?.uid || '—'}</div>
               <div className="truncate">
                 Dono do workspace local: {uidIsolationEval?.activeOwnerUid || 'não vinculado'}
@@ -850,6 +1115,20 @@ export const GoogleDriveSyncPanel: React.FC<GoogleDriveSyncPanelProps> = ({
                   : '—'}
               </div>
             </div>
+            {lastReport?.migrationReport?.migrated && (
+              <div className="bg-emerald-50 border border-emerald-200 rounded p-2 text-emerald-950 font-mono space-y-0.5">
+                <div className="font-bold font-sans">
+                  Migração segura de nome registrada:
+                </div>
+                <div>
+                  {lastReport.migrationReport.previousFileName} → {lastReport.migrationReport.newFileName}
+                </div>
+                <div>
+                  File ID preservado: {lastReport.migrationReport.preservedFileId} · SHA-256 idêntico:{' '}
+                  {lastReport.migrationReport.postRenameSha256.slice(0, 20)}...
+                </div>
+              </div>
+            )}
             <p className="text-slate-600 leading-relaxed pt-1 border-t border-slate-100">
               Controle de concorrência: leitura de revisão antes da gravação e conferência SHA-256 após gravação. A API Google Drive v3 não garante bloqueio atômico condicional ETag/If-Match no servidor; divergências detectadas interrompem a operação sem sobrescrever.
             </p>

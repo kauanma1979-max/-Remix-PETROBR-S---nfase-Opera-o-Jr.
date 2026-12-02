@@ -7,6 +7,7 @@ import {
   BACKUP_FILE_NAME,
   BACKUP_MODULES_REGISTRY,
   LEGACY_BACKUP_FILE_NAME,
+  LEGACY_DRIVE_BACKUP_FILE_NAME,
   STORAGE_KEYS,
 } from './backupRegistry';
 import type { CompleteBackupPayload } from './backupMigration';
@@ -33,6 +34,7 @@ import {
 export {
   BACKUP_FILE_NAME,
   LEGACY_BACKUP_FILE_NAME,
+  LEGACY_DRIVE_BACKUP_FILE_NAME,
   BACKUP_MODULES_REGISTRY,
   STORAGE_KEYS,
   generateCompleteBackupSync,

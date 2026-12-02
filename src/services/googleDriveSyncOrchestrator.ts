@@ -7,7 +7,7 @@
  * 4. Obter deviceId persistente
  * 5. Carregar BASE do IndexedDB (modo conservador se corrompida)
  * 6. Capturar snapshot LOCAL v2.3
- * 7. Localizar e baixar arquivo único REMOTO (`PLATAFORMA TRANSPETRO.json`)
+ * 7. Localizar arquivo único REMOTO (`Petrobras_Enfase_Operacao_Jr.json`) e detectar migração segura se existir legado
  * 8. Validar schema e integridade SHA-256 remota
  * 9. Executar mergeBackupPayloads(BASE, LOCAL, REMOTO)
  * 10. Interromper e abrir resolução de conflitos se houver conflitos
@@ -20,7 +20,11 @@
  * 17. Emitir relatório final
  */
 
-import { BACKUP_FILE_NAME, BACKUP_SCHEMA_VERSION } from '../utils/backupRegistry';
+import {
+  BACKUP_FILE_NAME,
+  BACKUP_SCHEMA_VERSION,
+  LEGACY_DRIVE_BACKUP_FILE_NAME,
+} from '../utils/backupRegistry';
 import type { CompleteBackupPayload } from '../utils/backupMigration';
 import { generateValidatedBackupAsync } from '../utils/backupSerializer';
 import {
@@ -83,6 +87,8 @@ export type SyncStepId =
   | 'loading_base'
   | 'capturing_local'
   | 'locating_remote'
+  | 'migrating_remote_name'
+  | 'verifying_remote_rename'
   | 'downloading_remote'
   | 'validating_remote'
   | 'merging'
@@ -103,6 +109,8 @@ export const SYNC_STEP_LABELS: Record<SyncStepId, string> = {
   loading_base: '5. Carregando última BASE confirmada do IndexedDB...',
   capturing_local: '6. Capturando snapshot LOCAL v2.3 e SHA-256...',
   locating_remote: `7. Localizando "${BACKUP_FILE_NAME}" no Google Drive...`,
+  migrating_remote_name: `7b. Renomeando arquivo legado no Drive para "${BACKUP_FILE_NAME}" (somente metadados)...`,
+  verifying_remote_rename: `7c. Confirmando "${BACKUP_FILE_NAME}", File ID original e integridade SHA-256...`,
   downloading_remote: '8. Baixando arquivo remoto do Google Drive...',
   validating_remote: '9. Validando schema e integridade SHA-256 do arquivo remoto...',
   merging: '10. Executando motor de merge de três vias (BASE × LOCAL × REMOTO)...',
@@ -131,6 +139,19 @@ export interface PendingSyncConflictSession {
   diagnostics: ThreeWayDiagnostic[];
 }
 
+export interface LegacyMigrationDiagnosticReport {
+  migrated: boolean;
+  previousFileName: string;
+  newFileName: string;
+  preservedFileId: string;
+  preRenameSha256: string;
+  postRenameSha256: string;
+  idPreserved: boolean;
+  nameConfirmed: boolean;
+  integrityConfirmed: boolean;
+  migratedAt: string;
+}
+
 export interface SyncExecutionReport {
   status: 'completed';
   firebaseUid: string;
@@ -148,6 +169,7 @@ export interface SyncExecutionReport {
   totalRecords: number;
   baseUpdated: boolean;
   corruptedBaseDetected: boolean;
+  migrationReport?: LegacyMigrationDiagnosticReport;
   diagnostics: ThreeWayDiagnostic[];
   concurrencyNote: string;
 }
@@ -161,18 +183,27 @@ export type SyncOrchestrationOutcome =
     }
   | {
       status: 'confirmation_required';
-      confirmationKind: 'create_first_remote' | 'recreate_missing_remote';
+      confirmationKind: 'create_first_remote' | 'recreate_missing_remote' | 'rename_legacy_remote';
       firebaseUid: string;
       googleEmail: string | null;
       deviceId: string;
       localTotalRecords: number;
       localSha256: string;
       hasExistingBase: boolean;
+      legacyFile?: DriveFileMetadata;
+      targetFileName?: string;
       message: string;
     }
   | {
       status: 'blocked_duplicate_files';
       duplicates: DriveFileMetadata[];
+      duplicateFileName?: string;
+      message: string;
+    }
+  | {
+      status: 'blocked_both_files_exist';
+      officialFile: DriveFileMetadata;
+      legacyFile: DriveFileMetadata;
       message: string;
     }
   | {
@@ -216,6 +247,7 @@ export interface SyncOrchestratorDeps {
 export interface RunSyncOptions {
   confirmFirstUpload?: boolean;
   confirmRecreateMissingRemote?: boolean;
+  confirmRenameLegacyRemote?: boolean;
   onProgress?: (step: SyncStepId, label: string) => void;
 }
 
@@ -326,6 +358,7 @@ async function commitSynchronizedState(params: {
   hadConflicts: boolean;
   conflictsResolvedCount: number;
   corruptedBaseDetected: boolean;
+  migrationReport?: LegacyMigrationDiagnosticReport;
   diagnostics: ThreeWayDiagnostic[];
   onProgress?: (step: SyncStepId, label: string) => void;
 }): Promise<SyncOrchestrationOutcome> {
@@ -508,6 +541,7 @@ async function commitSynchronizedState(params: {
       totalRecords: finalReport.totalRecords,
       baseUpdated: true,
       corruptedBaseDetected: params.corruptedBaseDetected,
+      ...(params.migrationReport ? { migrationReport: params.migrationReport } : {}),
       diagnostics: params.diagnostics,
       concurrencyNote: CONCURRENCY_HONEST_NOTE,
     };
@@ -636,19 +670,37 @@ export async function runGoogleDriveSync(
     const localBundle = await deps.captureLocalBackup();
     const localPayload = localBundle.payload;
 
-    // 7. Localizar o arquivo REMOTO único (`PLATAFORMA TRANSPETRO.json`)
+    // 7. Localizar arquivo oficial (`Petrobras_Enfase_Operacao_Jr.json`) e verificar existência de legado para migração
     step('locating_remote');
-    const locateRes = await deps.drive.locateBackupFile(accessToken, BACKUP_FILE_NAME);
+    const locateBundle = await deps.drive.locateBackupAndLegacyFiles(accessToken);
 
-    if (locateRes.status === 'duplicates') {
+    if (
+      locateBundle.situation === 'duplicates_official' ||
+      locateBundle.situation === 'duplicates_legacy'
+    ) {
+      const dupName =
+        locateBundle.situation === 'duplicates_official'
+          ? BACKUP_FILE_NAME
+          : LEGACY_DRIVE_BACKUP_FILE_NAME;
+      const idsList = locateBundle.duplicates.map((f) => f.id).join(', ');
       return {
         status: 'blocked_duplicate_files',
-        duplicates: locateRes.duplicates,
-        message: `Foram encontrados ${locateRes.duplicates.length} arquivos "${BACKUP_FILE_NAME}" no Google Drive. A sincronização foi interrompida para não escolher arbitrariamente; mantenha apenas um arquivo válido e tente novamente.`,
+        duplicates: locateBundle.duplicates,
+        duplicateFileName: dupName,
+        message: `Foram encontrados ${locateBundle.duplicates.length} arquivos "${dupName}" no Google Drive (IDs: ${idsList}). A sincronização foi interrompida para não escolher nem excluir arbitrariamente; mantenha apenas um arquivo válido e tente novamente.`,
       };
     }
 
-    if (locateRes.status === 'missing') {
+    if (locateBundle.situation === 'both_exist' && locateBundle.officialFile && locateBundle.legacyFile) {
+      return {
+        status: 'blocked_both_files_exist',
+        officialFile: locateBundle.officialFile,
+        legacyFile: locateBundle.legacyFile,
+        message: `Foram encontrados dois arquivos no Google Drive: o oficial "${BACKUP_FILE_NAME}" (ID: ${locateBundle.officialFile.id}) e o antigo "${LEGACY_DRIVE_BACKUP_FILE_NAME}" (ID: ${locateBundle.legacyFile.id}). Nenhuma gravação ou exclusão foi executada; avalie os dois arquivos e decida qual manter antes de sincronizar.`,
+      };
+    }
+
+    if (locateBundle.situation === 'neither') {
       // Cenário 5D: existe BASE, mas o arquivo remoto desapareceu
       if (baseRecord !== null) {
         if (!options?.confirmRecreateMissingRemote) {
@@ -661,6 +713,7 @@ export async function runGoogleDriveSync(
             localTotalRecords: localBundle.report.totalRecords,
             localSha256: localPayload.integrity?.sha256 || '',
             hasExistingBase: true,
+            targetFileName: BACKUP_FILE_NAME,
             message: `O arquivo remoto "${BACKUP_FILE_NAME}" não foi encontrado no Google Drive, embora exista uma BASE sincronizada anteriormente. Confirme se deseja reenviar os dados locais para recriar o arquivo remoto (seus dados locais permanecem preservados).`,
           };
         }
@@ -695,6 +748,7 @@ export async function runGoogleDriveSync(
           localTotalRecords: localBundle.report.totalRecords,
           localSha256: localPayload.integrity?.sha256 || '',
           hasExistingBase: false,
+          targetFileName: BACKUP_FILE_NAME,
           message: `Nenhum arquivo "${BACKUP_FILE_NAME}" encontrado no Google Drive. Confirme a criação do primeiro backup remoto com os ${localBundle.report.totalRecords} registro(s) deste dispositivo.`,
         };
       }
@@ -718,38 +772,168 @@ export async function runGoogleDriveSync(
       });
     }
 
-    // Arquivo remoto único localizado
-    const remoteFileMeta = locateRes.file!;
-    const expectedRevision = extractRevisionSnapshot(remoteFileMeta);
+    let remoteFileMeta: DriveFileMetadata;
+    let expectedRevision: DriveFileRevisionSnapshot;
+    let remotePayload: CompleteBackupPayload;
+    let migrationReport: LegacyMigrationDiagnosticReport | undefined;
 
-    // Baixar conteúdo do REMOTO
-    step('downloading_remote');
-    const remoteJsonText = await deps.drive.downloadBackupFileContent(
-      accessToken,
-      remoteFileMeta.id
-    );
+    if (locateBundle.situation === 'only_legacy' && locateBundle.legacyFile) {
+      // Caso A — Somente arquivo antigo (`PLATAFORMA TRANSPETRO.json`) encontrado:
+      // Baixa, valida schema v2.3 + SHA-256, exige confirmação explícita e renomeia somente metadados preservando ID e conteúdo.
+      const legacyFile = locateBundle.legacyFile;
+      const legacyRevision = extractRevisionSnapshot(legacyFile);
 
-    // 8. Validar schema e integridade remota antes de qualquer merge ou restauração
-    step('validating_remote');
-    const inspection = await deps.inspectRemoteJson(remoteJsonText);
-    if (
-      !inspection.canRestore ||
-      !inspection.migratedPayload ||
-      inspection.checksumStatus === 'mismatch'
-    ) {
-      return makeFailureOutcome({
-        failedStep: 'validating_remote',
-        fallbackCode: 'invalid_remote_backup',
-        error: new Error(
-          inspection.errors[0] ||
-            `O arquivo remoto "${BACKUP_FILE_NAME}" no Google Drive falhou na validação de integridade ou schema.`
-        ),
-        corruptedBaseDetected,
-        diagnostics,
+      step('downloading_remote');
+      const legacyJsonText = await deps.drive.downloadBackupFileContent(accessToken, legacyFile.id);
+
+      step('validating_remote');
+      const legacyInspection = await deps.inspectRemoteJson(legacyJsonText);
+      if (
+        !legacyInspection.canRestore ||
+        !legacyInspection.migratedPayload ||
+        legacyInspection.detectedVersion !== BACKUP_SCHEMA_VERSION ||
+        legacyInspection.checksumStatus !== 'verified'
+      ) {
+        return makeFailureOutcome({
+          failedStep: 'validating_remote',
+          fallbackCode: 'invalid_remote_backup',
+          error: new Error(
+            legacyInspection.errors[0] ||
+              `O arquivo legado "${LEGACY_DRIVE_BACKUP_FILE_NAME}" no Google Drive falhou na validação de schema v${BACKUP_SCHEMA_VERSION} ou integridade SHA-256. Nenhuma renomeação foi executada.`
+          ),
+          corruptedBaseDetected,
+          diagnostics,
+        });
+      }
+
+      const preRenameSha = legacyInspection.migratedPayload.integrity?.sha256 || '';
+      const preRenameCanonical = buildIntegrityCanonicalTarget(legacyInspection.migratedPayload);
+
+      if (!options?.confirmRenameLegacyRemote) {
+        return {
+          status: 'confirmation_required',
+          confirmationKind: 'rename_legacy_remote',
+          firebaseUid: authUser.uid,
+          googleEmail,
+          deviceId,
+          localTotalRecords: legacyInspection.totalRecords,
+          localSha256: preRenameSha,
+          hasExistingBase: baseRecord !== null,
+          legacyFile,
+          targetFileName: BACKUP_FILE_NAME,
+          message: `Arquivo anterior "${LEGACY_DRIVE_BACKUP_FILE_NAME}" (ID: ${legacyFile.id}) encontrado e validado (schema v${BACKUP_SCHEMA_VERSION}, SHA-256 verificado). Confirme a renomeação segura de metadados para "${BACKUP_FILE_NAME}", preservando o mesmo File ID e 100% do conteúdo sem criar novo arquivo.`,
+        };
+      }
+
+      step('migrating_remote_name');
+      const renamedMeta = await deps.drive.renameBackupFileMetadata(accessToken, {
+        fileId: legacyFile.id,
+        newName: BACKUP_FILE_NAME,
+        expectedRevision: legacyRevision,
       });
-    }
 
-    const remotePayload = inspection.migratedPayload;
+      step('verifying_remote_rename');
+      const postMeta = await deps.drive.getFileMetadata(accessToken, legacyFile.id);
+      if (postMeta.id !== legacyFile.id || postMeta.name !== BACKUP_FILE_NAME || renamedMeta.id !== legacyFile.id) {
+        throw new DriveServiceError(
+          'invalid_response',
+          `Falha na confirmação pós-renomeação: esperado ID "${legacyFile.id}" e nome "${BACKUP_FILE_NAME}", obtido ID "${postMeta.id}" e nome "${postMeta.name}".`,
+          { recoverable: true }
+        );
+      }
+
+      const postRenameJsonText = await deps.drive.downloadBackupFileContent(accessToken, postMeta.id);
+      const postInspection = await deps.inspectRemoteJson(postRenameJsonText);
+      if (
+        !postInspection.canRestore ||
+        !postInspection.migratedPayload ||
+        postInspection.checksumStatus !== 'verified'
+      ) {
+        throw new DriveServiceError(
+          'invalid_response',
+          `O arquivo "${BACKUP_FILE_NAME}" falhou na validação de integridade após a renomeação.`,
+          { recoverable: true }
+        );
+      }
+
+      const postRenameSha = postInspection.migratedPayload.integrity?.sha256 || '';
+      const postRenameCanonical = buildIntegrityCanonicalTarget(postInspection.migratedPayload);
+      if (
+        postRenameSha !== preRenameSha ||
+        postRenameCanonical !== preRenameCanonical ||
+        postRenameJsonText !== legacyJsonText
+      ) {
+        throw new DriveServiceError(
+          'concurrent_modification',
+          `O conteúdo de "${BACKUP_FILE_NAME}" divergiu após a renomeação de metadados. Operação interrompida sem alterar BASE nem dados locais.`,
+          { recoverable: true }
+        );
+      }
+
+      migrationReport = {
+        migrated: true,
+        previousFileName: legacyFile.name,
+        newFileName: postMeta.name,
+        preservedFileId: postMeta.id,
+        preRenameSha256: preRenameSha,
+        postRenameSha256: postRenameSha,
+        idPreserved: postMeta.id === legacyFile.id,
+        nameConfirmed: postMeta.name === BACKUP_FILE_NAME,
+        integrityConfirmed: true,
+        migratedAt: new Date().toISOString(),
+      };
+
+      diagnostics.push({
+        id: `legacy_drive_file_renamed::${postMeta.id}`,
+        severity: 'info',
+        moduleId: 'sync_engine',
+        code: 'legacy_drive_file_renamed',
+        message: `Migração segura concluída: "${legacyFile.name}" renomeado apenas em metadados para "${postMeta.name}" com preservação integral do File ID (${postMeta.id}) e SHA-256 (${postRenameSha.slice(0, 16)}...).`,
+      });
+
+      deps.updateUidSyncStatus(authUser.uid, {
+        lastDriveFileId: postMeta.id,
+        lastDriveFileName: postMeta.name,
+        lastGoogleEmail: googleEmail,
+      });
+
+      remoteFileMeta = postMeta;
+      expectedRevision = extractRevisionSnapshot(postMeta);
+      remotePayload = postInspection.migratedPayload;
+    } else {
+      // Caso B — Somente arquivo oficial (`Petrobras_Enfase_Operacao_Jr.json`) encontrado
+      remoteFileMeta = locateBundle.officialFile!;
+      expectedRevision = extractRevisionSnapshot(remoteFileMeta);
+
+      // Baixar conteúdo do REMOTO
+      step('downloading_remote');
+      const remoteJsonText = await deps.drive.downloadBackupFileContent(
+        accessToken,
+        remoteFileMeta.id
+      );
+
+      // 8. Validar schema e integridade remota antes de qualquer merge ou restauração
+      step('validating_remote');
+      const inspection = await deps.inspectRemoteJson(remoteJsonText);
+      if (
+        !inspection.canRestore ||
+        !inspection.migratedPayload ||
+        inspection.checksumStatus === 'mismatch'
+      ) {
+        return makeFailureOutcome({
+          failedStep: 'validating_remote',
+          fallbackCode: 'invalid_remote_backup',
+          error: new Error(
+            inspection.errors[0] ||
+              `O arquivo remoto "${BACKUP_FILE_NAME}" no Google Drive falhou na validação de integridade ou schema.`
+          ),
+          corruptedBaseDetected,
+          diagnostics,
+        });
+      }
+
+      remotePayload = inspection.migratedPayload;
+    }
 
     // 9. Executar merge de três vias (ou modo conservador sem BASE — cenários 5B / 5E)
     step('merging');
@@ -812,6 +996,7 @@ export async function runGoogleDriveSync(
       hadConflicts: false,
       conflictsResolvedCount: 0,
       corruptedBaseDetected,
+      migrationReport,
       diagnostics: combinedDiagnostics,
       onProgress: options?.onProgress,
     });
@@ -879,5 +1064,322 @@ export async function finalizeSyncWithResolvedConflicts(params: {
       corruptedBaseDetected: session.corruptedBaseDetected,
       diagnostics: session.diagnostics,
     });
+  }
+}
+
+export type LegacyMigrationOutcome =
+  | {
+      status: 'migrated';
+      remoteFile: DriveFileMetadata;
+      migrationReport: LegacyMigrationDiagnosticReport;
+      diagnostics: ThreeWayDiagnostic[];
+    }
+  | {
+      status: 'already_migrated';
+      remoteFile: DriveFileMetadata;
+      message: string;
+    }
+  | {
+      status: 'not_found';
+      message: string;
+    }
+  | {
+      status: 'confirmation_required';
+      legacyFile: DriveFileMetadata;
+      targetFileName: string;
+      remoteSha256: string;
+      totalRecords: number;
+      googleEmail: string | null;
+      message: string;
+    }
+  | {
+      status: 'blocked_both_files_exist';
+      officialFile: DriveFileMetadata;
+      legacyFile: DriveFileMetadata;
+      message: string;
+    }
+  | {
+      status: 'blocked_duplicate_files';
+      duplicates: DriveFileMetadata[];
+      duplicateFileName: string;
+      message: string;
+    }
+  | {
+      status: 'failed';
+      failedStep: SyncStepId;
+      errorCode: string;
+      recoverable: boolean;
+      legacyPreserved: true;
+      message: string;
+      diagnostics: ThreeWayDiagnostic[];
+    };
+
+/**
+ * Executa o procedimento dedicado de migração de nome (somente metadados) no Google Drive:
+ * `PLATAFORMA TRANSPETRO.json` -> `Petrobras_Enfase_Operacao_Jr.json`,
+ * preservando File ID, conteúdo JSON, schema v2.3, Base64 e SHA-256.
+ * Nunca altera conteúdo nem executa sem confirmação explícita.
+ */
+export async function migrateLegacyDriveBackupFile(
+  options?: {
+    confirmRename?: boolean;
+    expectedFileId?: string;
+    onProgress?: (step: SyncStepId, label: string) => void;
+  },
+  customDeps?: SyncOrchestratorDeps
+): Promise<LegacyMigrationOutcome> {
+  const deps = customDeps ?? createDefaultSyncOrchestratorDeps();
+  const diagnostics: ThreeWayDiagnostic[] = [];
+  let currentStep: SyncStepId = 'checking_auth';
+
+  const step = (s: SyncStepId) => {
+    currentStep = s;
+    options?.onProgress?.(s, SYNC_STEP_LABELS[s]);
+  };
+
+  try {
+    step('checking_auth');
+    const authUser = deps.getCurrentAuthUser();
+    if (!authUser || !authUser.uid) {
+      return {
+        status: 'failed',
+        failedStep: 'checking_auth',
+        errorCode: 'auth_required',
+        recoverable: true,
+        legacyPreserved: true,
+        message: 'Conecte uma conta Google antes de migrar o nome do arquivo.',
+        diagnostics,
+      };
+    }
+
+    const accessToken = deps.getDriveAccessToken();
+    if (!accessToken) {
+      return {
+        status: 'failed',
+        failedStep: 'checking_auth',
+        errorCode: 'drive_token_required',
+        recoverable: true,
+        legacyPreserved: true,
+        message: 'Token Google Drive ausente em memória. Reconecte antes de migrar.',
+        diagnostics,
+      };
+    }
+
+    step('checking_drive_identity');
+    const identity = await deps.drive.verifyGoogleAccountIdentity(accessToken, authUser.email);
+    const googleEmail = identity.emailAddress || authUser.email || null;
+
+    step('locating_remote');
+    const locateBundle = await deps.drive.locateBackupAndLegacyFiles(accessToken);
+
+    if (
+      locateBundle.situation === 'duplicates_official' ||
+      locateBundle.situation === 'duplicates_legacy'
+    ) {
+      const dupName =
+        locateBundle.situation === 'duplicates_official'
+          ? BACKUP_FILE_NAME
+          : LEGACY_DRIVE_BACKUP_FILE_NAME;
+      return {
+        status: 'blocked_duplicate_files',
+        duplicates: locateBundle.duplicates,
+        duplicateFileName: dupName,
+        message: `Duplicidade detectada para "${dupName}" (IDs: ${locateBundle.duplicates
+          .map((f) => f.id)
+          .join(', ')}). Migração interrompida sem exclusão ou alteração.`,
+      };
+    }
+
+    if (locateBundle.situation === 'both_exist' && locateBundle.officialFile && locateBundle.legacyFile) {
+      return {
+        status: 'blocked_both_files_exist',
+        officialFile: locateBundle.officialFile,
+        legacyFile: locateBundle.legacyFile,
+        message: `Ambos os arquivos "${BACKUP_FILE_NAME}" (ID: ${locateBundle.officialFile.id}) e "${LEGACY_DRIVE_BACKUP_FILE_NAME}" (ID: ${locateBundle.legacyFile.id}) existem no Drive. Migração interrompida para decisão do usuário.`,
+      };
+    }
+
+    if (locateBundle.situation === 'only_official' && locateBundle.officialFile) {
+      return {
+        status: 'already_migrated',
+        remoteFile: locateBundle.officialFile,
+        message: `O arquivo oficial "${BACKUP_FILE_NAME}" (ID: ${locateBundle.officialFile.id}) já está ativo no Google Drive.`,
+      };
+    }
+
+    if (locateBundle.situation === 'neither' || !locateBundle.legacyFile) {
+      return {
+        status: 'not_found',
+        message: `Nenhum arquivo "${BACKUP_FILE_NAME}" ou "${LEGACY_DRIVE_BACKUP_FILE_NAME}" encontrado no Google Drive.`,
+      };
+    }
+
+    const legacyFile = locateBundle.legacyFile;
+    if (legacyFile.name !== LEGACY_DRIVE_BACKUP_FILE_NAME) {
+      return {
+        status: 'failed',
+        failedStep: 'locating_remote',
+        errorCode: 'unexpected_file_name',
+        recoverable: true,
+        legacyPreserved: true,
+        message: `O nome atual encontrado (${legacyFile.name}) difere do arquivo legado esperado (${LEGACY_DRIVE_BACKUP_FILE_NAME}). Nenhuma alteração foi executada.`,
+        diagnostics,
+      };
+    }
+
+    if (
+      options?.expectedFileId &&
+      options.expectedFileId.trim() &&
+      legacyFile.id !== options.expectedFileId.trim()
+    ) {
+      return {
+        status: 'failed',
+        failedStep: 'locating_remote',
+        errorCode: 'unexpected_file_id',
+        recoverable: true,
+        legacyPreserved: true,
+        message: `O File ID localizado para "${LEGACY_DRIVE_BACKUP_FILE_NAME}" (${legacyFile.id}) difere do File ID esperado (${options.expectedFileId.trim()}). Nenhuma alteração foi executada.`,
+        diagnostics,
+      };
+    }
+
+    const expectedRevision = extractRevisionSnapshot(legacyFile);
+
+    step('downloading_remote');
+    const preJsonText = await deps.drive.downloadBackupFileContent(accessToken, legacyFile.id);
+
+    step('validating_remote');
+    const preInspection = await deps.inspectRemoteJson(preJsonText);
+    if (
+      !preInspection.canRestore ||
+      !preInspection.migratedPayload ||
+      preInspection.detectedVersion !== BACKUP_SCHEMA_VERSION ||
+      preInspection.checksumStatus !== 'verified'
+    ) {
+      return {
+        status: 'failed',
+        failedStep: 'validating_remote',
+        errorCode: 'invalid_remote_backup',
+        recoverable: true,
+        legacyPreserved: true,
+        message:
+          preInspection.errors[0] ||
+          `O arquivo "${LEGACY_DRIVE_BACKUP_FILE_NAME}" não passou na validação de schema v${BACKUP_SCHEMA_VERSION} ou SHA-256.`,
+        diagnostics,
+      };
+    }
+
+    const preSha256 = preInspection.migratedPayload.integrity?.sha256 || '';
+    const preCanonical = buildIntegrityCanonicalTarget(preInspection.migratedPayload);
+
+    if (!options?.confirmRename) {
+      return {
+        status: 'confirmation_required',
+        legacyFile,
+        targetFileName: BACKUP_FILE_NAME,
+        remoteSha256: preSha256,
+        totalRecords: preInspection.totalRecords,
+        googleEmail,
+        message: `Arquivo "${LEGACY_DRIVE_BACKUP_FILE_NAME}" (ID: ${legacyFile.id}) validado com schema v${BACKUP_SCHEMA_VERSION} e SHA-256 íntegro. Confirme para renomear apenas os metadados para "${BACKUP_FILE_NAME}".`,
+      };
+    }
+
+    step('migrating_remote_name');
+    const renamedMeta = await deps.drive.renameBackupFileMetadata(accessToken, {
+      fileId: legacyFile.id,
+      newName: BACKUP_FILE_NAME,
+      expectedRevision,
+    });
+
+    step('verifying_remote_rename');
+    const postMeta = await deps.drive.getFileMetadata(accessToken, legacyFile.id);
+    if (postMeta.id !== legacyFile.id || postMeta.name !== BACKUP_FILE_NAME || renamedMeta.id !== legacyFile.id) {
+      return {
+        status: 'failed',
+        failedStep: 'verifying_remote_rename',
+        errorCode: 'rename_verification_failed',
+        recoverable: true,
+        legacyPreserved: true,
+        message: `Falha ao confirmar nome "${BACKUP_FILE_NAME}" ou preservação do File ID "${legacyFile.id}" após renomeação.`,
+        diagnostics,
+      };
+    }
+
+    const postJsonText = await deps.drive.downloadBackupFileContent(accessToken, postMeta.id);
+    const postInspection = await deps.inspectRemoteJson(postJsonText);
+    const postSha256 = postInspection.migratedPayload?.integrity?.sha256 || '';
+    const postCanonical = postInspection.migratedPayload
+      ? buildIntegrityCanonicalTarget(postInspection.migratedPayload)
+      : '';
+
+    if (
+      !postInspection.canRestore ||
+      postInspection.detectedVersion !== BACKUP_SCHEMA_VERSION ||
+      postInspection.checksumStatus !== 'verified' ||
+      postSha256 !== preSha256 ||
+      postCanonical !== preCanonical ||
+      postJsonText !== preJsonText
+    ) {
+      return {
+        status: 'failed',
+        failedStep: 'verifying_remote_rename',
+        errorCode: 'post_rename_integrity_mismatch',
+        recoverable: true,
+        legacyPreserved: true,
+        message: 'Divergência de conteúdo ou SHA-256 detectada após a renomeação.',
+        diagnostics,
+      };
+    }
+
+    const migrationReport: LegacyMigrationDiagnosticReport = {
+      migrated: true,
+      previousFileName: legacyFile.name,
+      newFileName: postMeta.name,
+      preservedFileId: postMeta.id,
+      preRenameSha256: preSha256,
+      postRenameSha256: postSha256,
+      idPreserved: true,
+      nameConfirmed: true,
+      integrityConfirmed: true,
+      migratedAt: new Date().toISOString(),
+    };
+
+    diagnostics.push({
+      id: `legacy_drive_file_renamed::${postMeta.id}`,
+      severity: 'info',
+      moduleId: 'sync_engine',
+      code: 'legacy_drive_file_renamed',
+      message: `Migração de metadados concluída: "${legacyFile.name}" -> "${postMeta.name}" (File ID preservado: ${postMeta.id}, SHA-256: ${postSha256}).`,
+    });
+
+    deps.updateUidSyncStatus(authUser.uid, {
+      lastDriveFileId: postMeta.id,
+      lastDriveFileName: postMeta.name,
+      lastGoogleEmail: googleEmail,
+      lastSyncMessage: `Arquivo renomeado com segurança para "${BACKUP_FILE_NAME}" preservando ID e integridade.`,
+    });
+
+    step('completed');
+    return {
+      status: 'migrated',
+      remoteFile: postMeta,
+      migrationReport,
+      diagnostics,
+    };
+  } catch (error) {
+    const code =
+      error instanceof DriveServiceError ? error.code : 'migration_error';
+    const recoverable = error instanceof DriveServiceError ? error.recoverable : true;
+    const message =
+      error instanceof Error ? error.message : 'Falha durante a renomeação segura do arquivo no Drive.';
+    return {
+      status: 'failed',
+      failedStep: currentStep,
+      errorCode: code,
+      recoverable,
+      legacyPreserved: true,
+      message,
+      diagnostics,
+    };
   }
 }
